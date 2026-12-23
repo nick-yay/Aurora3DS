@@ -36,6 +36,12 @@ class Scheduler final {
 public:
     Scheduler() = default;
 
+    // Preallocates room for `threads` live threads, so that creating and waking
+    // up to that many never allocates. Returns false on allocation failure.
+    bool reserve(std::size_t threads) noexcept;
+    // Discards every thread and rewinds the clock, keeping reserved storage.
+    void clear() noexcept;
+
     // New threads begin runnable. `id` is unchanged on failure.
     SchedulerStatus create_thread(std::uint32_t priority, ThreadId& id);
     SchedulerStatus exit_thread(ThreadId id) noexcept;
@@ -58,6 +64,12 @@ public:
     // unchanged.
     SchedulerStatus advance_by(std::uint64_t ticks);
     SchedulerStatus advance_to(std::uint64_t tick);
+    // Advances toward `limit` but stops at the first deadline on the way.
+    // `expired` receives the sleepers woken there, or is left empty.
+    SchedulerStatus advance_toward(std::uint64_t limit,
+                                   std::vector<ThreadId>& expired);
+    // Earliest deadline among sleeping threads.
+    std::optional<std::uint64_t> next_deadline() const noexcept;
 
     SchedulerStatus state_of(ThreadId id, ThreadState& state) const noexcept;
     SchedulerStatus priority_of(ThreadId id, std::uint32_t& priority) const noexcept;
@@ -89,6 +101,7 @@ private:
     SchedulerStatus make_runnable(Slot& slot) noexcept;
 
     std::vector<Slot> slots_;
+    std::vector<std::uint32_t> due_slots_;  // Woken by the last advance.
     std::uint64_t current_tick_ = 0;
     std::uint64_t next_ready_sequence_ = 1;
     bool ready_sequence_exhausted_ = false;

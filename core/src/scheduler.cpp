@@ -63,6 +63,64 @@ std::uint64_t Scheduler::take_ready_sequence() noexcept {
     return result;
 }
 
+bool Scheduler::reserve(std::size_t threads) noexcept {
+    try {
+        slots_.reserve(threads);
+        due_slots_.reserve(threads);
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const std::length_error&) {
+        return false;
+    }
+    return true;
+}
+
+void Scheduler::clear() noexcept {
+    slots_.clear();
+    due_slots_.clear();
+    current_tick_ = 0;
+    next_ready_sequence_ = 1;
+    ready_sequence_exhausted_ = false;
+}
+
+std::optional<std::uint64_t> Scheduler::next_deadline() const noexcept {
+    std::optional<std::uint64_t> earliest;
+    for (const Slot& slot : slots_) {
+        if (slot.allocated && slot.thread.state == ThreadState::sleeping &&
+            (!earliest || slot.thread.wake_deadline < *earliest)) {
+            earliest = slot.thread.wake_deadline;
+        }
+    }
+    return earliest;
+}
+
+SchedulerStatus Scheduler::advance_toward(std::uint64_t limit,
+                                          std::vector<ThreadId>& expired) {
+    expired.clear();
+    if (limit < current_tick_) {
+        return SchedulerStatus::time_reversal;
+    }
+    try {
+        expired.reserve(slots_.size());
+    } catch (const std::bad_alloc&) {
+        return SchedulerStatus::allocation_failure;
+    } catch (const std::length_error&) {
+        return SchedulerStatus::allocation_failure;
+    }
+
+    const std::optional<std::uint64_t> deadline = next_deadline();
+    const SchedulerStatus advanced =
+        advance_to(deadline && *deadline < limit ? *deadline : limit);
+    if (advanced != SchedulerStatus::success) {
+        return advanced;
+    }
+    for (const std::uint32_t index : due_slots_) {
+        expired.push_back(
+            (static_cast<ThreadId>(slots_[index].generation) << 32U) | (index + 1U));
+    }
+    return SchedulerStatus::success;
+}
+
 SchedulerStatus Scheduler::create_thread(std::uint32_t priority, ThreadId& id) {
     if (!has_ready_sequence()) {
         return SchedulerStatus::sequence_exhausted;
@@ -269,14 +327,14 @@ SchedulerStatus Scheduler::advance_by(std::uint64_t ticks) {
         }
     }
 
-    std::vector<std::uint32_t> due_slots;
+    due_slots_.clear();
     try {
-        due_slots.reserve(due_count);
+        due_slots_.reserve(due_count);
         for (std::size_t index = 0; index < slots_.size(); ++index) {
             const Slot& slot = slots_[index];
             if (slot.allocated && slot.thread.state == ThreadState::sleeping &&
                 slot.thread.wake_deadline <= new_tick) {
-                due_slots.push_back(static_cast<std::uint32_t>(index));
+                due_slots_.push_back(static_cast<std::uint32_t>(index));
             }
         }
     } catch (const std::bad_alloc&) {
@@ -285,8 +343,8 @@ SchedulerStatus Scheduler::advance_by(std::uint64_t ticks) {
         return SchedulerStatus::allocation_failure;
     }
 
-    std::sort(due_slots.begin(), due_slots.end(), [this](std::uint32_t left,
-                                                         std::uint32_t right) {
+    std::sort(due_slots_.begin(), due_slots_.end(), [this](std::uint32_t left,
+                                                           std::uint32_t right) {
         const Slot& left_slot = slots_[left];
         const Slot& right_slot = slots_[right];
         if (left_slot.thread.wake_deadline != right_slot.thread.wake_deadline) {
@@ -296,7 +354,7 @@ SchedulerStatus Scheduler::advance_by(std::uint64_t ticks) {
     });
 
     current_tick_ = new_tick;
-    for (const std::uint32_t index : due_slots) {
+    for (const std::uint32_t index : due_slots_) {
         Slot& slot = slots_[index];
         slot.thread.ready_sequence = take_ready_sequence();
         slot.thread.wake_deadline = 0;

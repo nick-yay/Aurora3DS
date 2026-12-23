@@ -5,6 +5,7 @@ add_library(aurora_core STATIC
     src/core.cpp
     src/program.cpp
     src/address_space.cpp
+    src/kernel.cpp
     src/kernel_memory.cpp
     src/kernel_objects.cpp
     src/scheduler.cpp

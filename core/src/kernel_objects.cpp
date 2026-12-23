@@ -1,194 +1,181 @@
 #include <aurora/kernel_objects.hpp>
 
-#include <limits>
-#include <new>
-#include <stdexcept>
+#include <algorithm>
 
 namespace aurora {
 
-KernelObjectResult KernelObjectTable::success() noexcept {
-    return {KernelObjectStatus::success};
+KernelObjectTable::KernelObjectTable(std::size_t handle_capacity,
+                                     std::size_t object_capacity)
+    : handles_(std::min(handle_capacity, std::size_t{max_handle_capacity})),
+      objects_(object_capacity) {}
+
+const KernelObjectTable::Object& KernelObjectTable::object(
+    KernelObjectId id) const noexcept {
+    return objects_[id - 1U];
 }
 
-KernelObjectResult KernelObjectTable::failure(KernelObjectStatus status) noexcept {
-    return {status};
+KernelObjectTable::Object& KernelObjectTable::object(KernelObjectId id) noexcept {
+    return objects_[id - 1U];
 }
 
-bool KernelObjectTable::decode(KernelHandle handle, std::size_t& index,
-                               std::uint32_t& generation) const noexcept {
-    if (!handle) {
-        return false;
+KernelObjectResult KernelObjectTable::allocate(KernelObjectType type,
+                                               bool manual_reset, bool signaled,
+                                               KernelObjectId& out) noexcept {
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+        if (objects_[index].references == 0) {
+            objects_[index] = Object{1, type, manual_reset, signaled};
+            ++live_count_;
+            out = static_cast<KernelObjectId>(index + 1U);
+            return {};
+        }
     }
-
-    const std::uint32_t encoded_index =
-        static_cast<std::uint32_t>(handle.value & 0xFFFFFFFFULL);
-    generation = static_cast<std::uint32_t>(handle.value >> 32U);
-    if (encoded_index == 0 || generation == 0) {
-        return false;
-    }
-
-    index = static_cast<std::size_t>(encoded_index - 1U);
-    return index < slots_.size();
-}
-
-KernelObjectResult KernelObjectTable::find(KernelHandle handle,
-                                           KernelObjectType expected,
-                                           Slot*& slot) noexcept {
-    std::size_t index = 0;
-    std::uint32_t generation = 0;
-    if (!decode(handle, index, generation)) {
-        return failure(KernelObjectStatus::invalid_handle);
-    }
-
-    Slot& candidate = slots_[index];
-    if (!candidate.occupied || candidate.generation != generation) {
-        return failure(KernelObjectStatus::invalid_handle);
-    }
-    if (candidate.type != expected) {
-        return failure(KernelObjectStatus::wrong_type);
-    }
-
-    slot = &candidate;
-    return success();
-}
-
-KernelObjectResult KernelObjectTable::find(KernelHandle handle,
-                                           KernelObjectType expected,
-                                           const Slot*& slot) const noexcept {
-    std::size_t index = 0;
-    std::uint32_t generation = 0;
-    if (!decode(handle, index, generation)) {
-        return failure(KernelObjectStatus::invalid_handle);
-    }
-
-    const Slot& candidate = slots_[index];
-    if (!candidate.occupied || candidate.generation != generation) {
-        return failure(KernelObjectStatus::invalid_handle);
-    }
-    if (candidate.type != expected) {
-        return failure(KernelObjectStatus::wrong_type);
-    }
-
-    slot = &candidate;
-    return success();
+    return {KernelObjectStatus::capacity_exceeded};
 }
 
 KernelObjectResult KernelObjectTable::create_event(bool manual_reset,
                                                    bool initially_signaled,
                                                    KernelHandle& out) noexcept {
-    std::size_t index = 0;
-    for (; index < slots_.size(); ++index) {
-        if (!slots_[index].occupied && !slots_[index].retired) {
-            Slot& slot = slots_[index];
-            slot.type = KernelObjectType::event;
-            slot.occupied = true;
-            slot.event_manual_reset = manual_reset;
-            slot.event_signaled = initially_signaled;
-            ++live_count_;
+    KernelObjectId id = 0;
+    KernelObjectResult result = allocate(KernelObjectType::event, manual_reset,
+                                         initially_signaled, id);
+    if (!result) {
+        return result;
+    }
+    result = open_handle(id, out);
+    release(id);
+    return result;
+}
 
-            const std::uint64_t low = static_cast<std::uint64_t>(index + 1U);
-            out.value = (static_cast<std::uint64_t>(slot.generation) << 32U) | low;
-            return success();
+KernelObjectResult KernelObjectTable::create_thread(KernelObjectId& out) noexcept {
+    return allocate(KernelObjectType::thread, true, false, out);
+}
+
+KernelObjectResult KernelObjectTable::open_handle(KernelObjectId id,
+                                                  KernelHandle& out) noexcept {
+    for (std::size_t index = 0; index < handles_.size(); ++index) {
+        HandleSlot& slot = handles_[index];
+        if (slot.object == 0) {
+            slot.object = id;
+            retain(id);
+            out.value = (static_cast<std::uint32_t>(slot.generation) << 16U) |
+                        static_cast<std::uint32_t>(index + 1U);
+            return {};
         }
     }
+    return {KernelObjectStatus::capacity_exceeded};
+}
 
-    if (slots_.size() >=
-        static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
-        return failure(KernelObjectStatus::capacity_exceeded);
+KernelObjectResult KernelObjectTable::lookup(KernelHandle handle,
+                                             KernelObjectId& out) const noexcept {
+    const std::uint32_t encoded_slot = handle.value & 0xFFFFU;
+    if (encoded_slot == 0 || encoded_slot > handles_.size()) {
+        return {KernelObjectStatus::invalid_handle};
     }
-
-    try {
-        slots_.emplace_back();
-    } catch (const std::bad_alloc&) {
-        return failure(KernelObjectStatus::allocation_failure);
-    } catch (const std::length_error&) {
-        return failure(KernelObjectStatus::capacity_exceeded);
+    const HandleSlot& slot = handles_[encoded_slot - 1U];
+    if (slot.object == 0 || slot.generation != handle.value >> 16U) {
+        return {KernelObjectStatus::invalid_handle};
     }
+    out = slot.object;
+    return {};
+}
 
-    Slot& slot = slots_.back();
-    slot.type = KernelObjectType::event;
-    slot.occupied = true;
-    slot.event_manual_reset = manual_reset;
-    slot.event_signaled = initially_signaled;
-    ++live_count_;
-
-    const std::uint64_t low = static_cast<std::uint64_t>(slots_.size());
-    out.value = (static_cast<std::uint64_t>(slot.generation) << 32U) | low;
-    return success();
+KernelObjectResult KernelObjectTable::find_event(KernelHandle handle,
+                                                 KernelObjectId& out) const noexcept {
+    KernelObjectId id = 0;
+    const KernelObjectResult found = lookup(handle, id);
+    if (!found) {
+        return found;
+    }
+    if (object(id).type != KernelObjectType::event) {
+        return {KernelObjectStatus::wrong_type};
+    }
+    out = id;
+    return {};
 }
 
 KernelObjectResult KernelObjectTable::signal_event(KernelHandle handle) noexcept {
-    Slot* slot = nullptr;
-    const KernelObjectResult found = find(handle, KernelObjectType::event, slot);
-    if (!found) {
-        return found;
+    KernelObjectId id = 0;
+    const KernelObjectResult found = find_event(handle, id);
+    if (found) {
+        set_signaled(id, true);
     }
-    slot->event_signaled = true;
-    return success();
+    return found;
 }
 
 KernelObjectResult KernelObjectTable::reset_event(KernelHandle handle) noexcept {
-    Slot* slot = nullptr;
-    const KernelObjectResult found = find(handle, KernelObjectType::event, slot);
-    if (!found) {
-        return found;
+    KernelObjectId id = 0;
+    const KernelObjectResult found = find_event(handle, id);
+    if (found) {
+        set_signaled(id, false);
     }
-    slot->event_signaled = false;
-    return success();
+    return found;
 }
 
 KernelEventWaitResult KernelObjectTable::try_wait_event(KernelHandle handle) noexcept {
-    Slot* slot = nullptr;
-    const KernelObjectResult found = find(handle, KernelObjectType::event, slot);
+    KernelObjectId id = 0;
+    const KernelObjectResult found = find_event(handle, id);
     if (!found) {
         return {found.status, false};
     }
-
-    const bool signaled = slot->event_signaled;
-    if (signaled && !slot->event_manual_reset) {
-        slot->event_signaled = false;
-    }
-    return {KernelObjectStatus::success, signaled};
+    return {KernelObjectStatus::success, try_acquire(id)};
 }
 
 KernelObjectResult KernelObjectTable::type_of(KernelHandle handle,
                                               KernelObjectType& out) const noexcept {
-    std::size_t index = 0;
-    std::uint32_t generation = 0;
-    if (!decode(handle, index, generation)) {
-        return failure(KernelObjectStatus::invalid_handle);
+    KernelObjectId id = 0;
+    const KernelObjectResult found = lookup(handle, id);
+    if (found) {
+        out = object(id).type;
     }
-
-    const Slot& slot = slots_[index];
-    if (!slot.occupied || slot.generation != generation) {
-        return failure(KernelObjectStatus::invalid_handle);
-    }
-    out = slot.type;
-    return success();
+    return found;
 }
 
 KernelObjectResult KernelObjectTable::close(KernelHandle handle) noexcept {
-    std::size_t index = 0;
-    std::uint32_t generation = 0;
-    if (!decode(handle, index, generation)) {
-        return failure(KernelObjectStatus::invalid_handle);
+    KernelObjectId id = 0;
+    const KernelObjectResult found = lookup(handle, id);
+    if (!found) {
+        return found;
     }
+    HandleSlot& slot = handles_[(handle.value & 0xFFFFU) - 1U];
+    slot.object = 0;
+    if (++slot.generation == 0) {
+        slot.generation = 1;
+    }
+    release(id);
+    return {};
+}
 
-    Slot& slot = slots_[index];
-    if (!slot.occupied || slot.generation != generation) {
-        return failure(KernelObjectStatus::invalid_handle);
-    }
+void KernelObjectTable::retain(KernelObjectId id) noexcept {
+    ++object(id).references;
+}
 
-    slot.occupied = false;
-    slot.event_manual_reset = false;
-    slot.event_signaled = false;
-    if (slot.generation == std::numeric_limits<std::uint32_t>::max()) {
-        slot.retired = true;
-    } else {
-        ++slot.generation;
+void KernelObjectTable::release(KernelObjectId id) noexcept {
+    if (--object(id).references == 0) {
+        --live_count_;
     }
-    --live_count_;
-    return success();
+}
+
+bool KernelObjectTable::try_acquire(KernelObjectId id) noexcept {
+    Object& target = object(id);
+    const bool signaled = target.signaled;
+    if (signaled && !target.manual_reset) {
+        target.signaled = false;
+    }
+    return signaled;
+}
+
+void KernelObjectTable::set_signaled(KernelObjectId id, bool signaled) noexcept {
+    object(id).signaled = signaled;
+}
+
+bool KernelObjectTable::is_oneshot(KernelObjectId id) const noexcept {
+    return !object(id).manual_reset;
+}
+
+void KernelObjectTable::clear() noexcept {
+    std::fill(handles_.begin(), handles_.end(), HandleSlot{});
+    std::fill(objects_.begin(), objects_.end(), Object{});
+    live_count_ = 0;
 }
 
 std::size_t KernelObjectTable::live_count() const noexcept {
@@ -196,4 +183,3 @@ std::size_t KernelObjectTable::live_count() const noexcept {
 }
 
 }  // namespace aurora
-

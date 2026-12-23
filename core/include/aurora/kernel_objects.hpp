@@ -6,18 +6,22 @@
 
 namespace aurora {
 
-// Kernel handles are opaque guest-independent tokens. The low 32 bits encode
-// a one-based slot index and the high 32 bits encode that slot's generation.
-// Android/HLE boundaries should translate these tokens if a guest ABI needs a
-// narrower handle representation.
+// A 32-bit guest handle: a one-based handle slot in the low half and the
+// slot's generation in the high half. Zero is never issued, a closed value is
+// not issued again until its slot's generation wraps, and no value collides
+// with the 0xFFFF8000 pseudo-handles.
 struct KernelHandle {
-    std::uint64_t value = 0;
+    std::uint32_t value = 0;
 
     explicit operator bool() const noexcept { return value != 0; }
 };
 
+// Internal name of a reference-counted object. Zero means no object.
+using KernelObjectId = std::uint32_t;
+
 enum class KernelObjectType : std::uint8_t {
     event = 1,
+    thread = 2,
 };
 
 enum class KernelObjectStatus : std::uint8_t {
@@ -25,7 +29,6 @@ enum class KernelObjectStatus : std::uint8_t {
     invalid_handle,
     wrong_type,
     capacity_exceeded,
-    allocation_failure,
 };
 
 struct KernelObjectResult {
@@ -45,19 +48,30 @@ struct KernelEventWaitResult {
     }
 };
 
-// Session-owned table for deterministic HLE kernel objects. Calls must be
-// serialized by the session owner; this class does not use host waiters.
-// Closing a handle invalidates its token before the slot can be reused.
+// Session-owned handles and reference-counted objects for the HLE kernel.
+// All storage is allocated by the constructor. Calls must be serialized by the
+// session owner; this class does not use host waiters.
 class KernelObjectTable final {
 public:
-    KernelObjectTable() = default;
+    static constexpr std::size_t default_capacity = 256;
+    static constexpr std::size_t max_handle_capacity = 0x7FFF;
+
+    explicit KernelObjectTable(std::size_t handle_capacity = default_capacity,
+                               std::size_t object_capacity = default_capacity);
     KernelObjectTable(const KernelObjectTable&) = delete;
     KernelObjectTable& operator=(const KernelObjectTable&) = delete;
     KernelObjectTable(KernelObjectTable&&) = delete;
     KernelObjectTable& operator=(KernelObjectTable&&) = delete;
 
+    // The new event is referenced only by the returned handle.
     KernelObjectResult create_event(bool manual_reset, bool initially_signaled,
                                     KernelHandle& out) noexcept;
+    // The new thread object holds one reference, owned by the running thread.
+    // It is signaled (permanently) once that thread terminates.
+    KernelObjectResult create_thread(KernelObjectId& out) noexcept;
+    // Adds a handle, and therefore a reference, to a live object.
+    KernelObjectResult open_handle(KernelObjectId id, KernelHandle& out) noexcept;
+
     KernelObjectResult signal_event(KernelHandle handle) noexcept;
     KernelObjectResult reset_event(KernelHandle handle) noexcept;
 
@@ -68,31 +82,45 @@ public:
 
     KernelObjectResult type_of(KernelHandle handle,
                                KernelObjectType& out) const noexcept;
+    KernelObjectResult lookup(KernelHandle handle, KernelObjectId& out) const noexcept;
+    // Releases the handle's reference; other references keep the object alive.
     KernelObjectResult close(KernelHandle handle) noexcept;
+
+    // Object access for holders of a reference. `id` must be live.
+    void retain(KernelObjectId id) noexcept;
+    void release(KernelObjectId id) noexcept;
+    bool try_acquire(KernelObjectId id) noexcept;
+    void set_signaled(KernelObjectId id, bool signaled) noexcept;
+    // True when one signal satisfies exactly one waiter.
+    bool is_oneshot(KernelObjectId id) const noexcept;
+
+    // Discards every handle and object; handle values restart from scratch.
+    void clear() noexcept;
     std::size_t live_count() const noexcept;
 
 private:
-    struct Slot {
-        std::uint32_t generation = 1;
+    struct Object {
+        std::uint32_t references = 0;
         KernelObjectType type = KernelObjectType::event;
-        bool occupied = false;
-        bool retired = false;
-        bool event_manual_reset = false;
-        bool event_signaled = false;
+        bool manual_reset = false;
+        bool signaled = false;
     };
 
-    static KernelObjectResult success() noexcept;
-    static KernelObjectResult failure(KernelObjectStatus status) noexcept;
-    bool decode(KernelHandle handle, std::size_t& index,
-                std::uint32_t& generation) const noexcept;
-    KernelObjectResult find(KernelHandle handle, KernelObjectType expected,
-                            Slot*& slot) noexcept;
-    KernelObjectResult find(KernelHandle handle, KernelObjectType expected,
-                            const Slot*& slot) const noexcept;
+    struct HandleSlot {
+        std::uint16_t generation = 1;
+        KernelObjectId object = 0;
+    };
 
-    std::vector<Slot> slots_;
+    KernelObjectResult allocate(KernelObjectType type, bool manual_reset,
+                                bool signaled, KernelObjectId& out) noexcept;
+    KernelObjectResult find_event(KernelHandle handle,
+                                  KernelObjectId& out) const noexcept;
+    const Object& object(KernelObjectId id) const noexcept;
+    Object& object(KernelObjectId id) noexcept;
+
+    std::vector<HandleSlot> handles_;
+    std::vector<Object> objects_;
     std::size_t live_count_ = 0;
 };
 
 }  // namespace aurora
-
