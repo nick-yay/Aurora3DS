@@ -1,5 +1,7 @@
 #pragma once
 
+#include <aurora/address_space.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -63,12 +65,20 @@ public:
     bool set_register(std::size_t index, std::uint32_t value) noexcept;
 
     StepResult step(Memory& memory) noexcept;
+    StepResult step(AddressSpace& memory) noexcept;
     RunResult run(Memory& memory, std::size_t max_steps) noexcept;
+    RunResult run(AddressSpace& memory, std::size_t max_steps) noexcept;
 
 private:
     std::array<std::uint32_t, 15> registers_{};
     std::uint32_t program_counter_ = 0;
     std::uint32_t cpsr_ = 0;
+
+    template <typename BackingMemory>
+    StepResult step_impl(BackingMemory& memory) noexcept;
+
+    template <typename BackingMemory>
+    RunResult run_impl(BackingMemory& memory, std::size_t max_steps) noexcept;
 };
 
 }  // namespace aurora

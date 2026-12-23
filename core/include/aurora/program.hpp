@@ -10,10 +10,9 @@
 
 namespace aurora {
 
-// The first loader uses a zero-based linear memory image. Addresses above this
-// limit are rejected; a sparse address space is a future replacement.
-constexpr std::size_t kMaxProgramMemoryBytes = 64U * 1024U * 1024U;
 constexpr std::size_t kMaxElfFileBytes = 64U * 1024U * 1024U;
+constexpr std::size_t kMaxProgramMemoryBytes =
+    static_cast<std::size_t>(AddressSpace::max_mapped_bytes);
 
 enum class ProgramLoadStatus {
     success,
@@ -38,9 +37,8 @@ enum class ProgramLoadStatus {
 
 struct ProgramImage {
     ProgramImage();
-    ProgramImage(std::size_t memory_size, std::uint32_t entry);
 
-    Memory memory;
+    AddressSpace memory;
     std::uint32_t entry_point = 0;
 };
 
@@ -90,7 +88,7 @@ public:
     const std::optional<RunResult>& last_result() const noexcept;
     std::uint32_t program_counter() const noexcept;
     bool get_register(std::size_t index, std::uint32_t& value) const noexcept;
-    const Memory* memory() const noexcept;
+    const AddressSpace* memory() const noexcept;
 
 private:
     ProgramImage program_;

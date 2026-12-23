@@ -1,7 +1,10 @@
 #include <aurora/program.hpp>
 
 #include <algorithm>
+#include <iterator>
+#include <map>
 #include <new>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -14,6 +17,8 @@ constexpr std::uint32_t kPtLoad = 1;
 constexpr std::uint32_t kPtDynamic = 2;
 constexpr std::uint32_t kPtInterp = 3;
 constexpr std::uint32_t kPfExecute = 1;
+constexpr std::uint32_t kPfWrite = 2;
+constexpr std::uint32_t kPfRead = 4;
 
 struct LoadSegment {
     std::uint32_t file_offset;
@@ -54,10 +59,7 @@ ProgramLoadResult failure(ProgramLoadStatus status, const char* diagnostic) {
 
 }  // namespace
 
-ProgramImage::ProgramImage() : memory(0), entry_point(0) {}
-
-ProgramImage::ProgramImage(std::size_t memory_size, std::uint32_t entry)
-    : memory(memory_size), entry_point(entry) {}
+ProgramImage::ProgramImage() = default;
 
 ProgramLoadResult load_elf32_arm(const std::vector<std::uint8_t>& bytes,
                                  ProgramImage& out) {
@@ -119,7 +121,6 @@ ProgramLoadResult load_elf32_arm(const std::vector<std::uint8_t>& bytes,
         std::vector<LoadSegment> segments;
         segments.reserve(phnum);
         std::uint64_t total_memory = 0;
-        std::uint64_t memory_end = 0;
 
         for (std::uint32_t index = 0; index < phnum; ++index) {
             const std::size_t offset = static_cast<std::size_t>(phoff) +
@@ -159,9 +160,9 @@ ProgramLoadResult load_elf32_arm(const std::vector<std::uint8_t>& bytes,
             const std::uint64_t segment_end =
                 static_cast<std::uint64_t>(segment.virtual_address) +
                 segment.memory_size;
-            if (segment_end > kMaxProgramMemoryBytes) {
+            if (segment_end > (std::uint64_t{1} << 32U)) {
                 return failure(ProgramLoadStatus::memory_limit_exceeded,
-                               "PT_LOAD exceeds the 64 MiB linear address limit");
+                               "PT_LOAD exceeds the 32-bit guest address space");
             }
             total_memory += segment.memory_size;
             if (total_memory > kMaxProgramMemoryBytes) {
@@ -169,7 +170,6 @@ ProgramLoadResult load_elf32_arm(const std::vector<std::uint8_t>& bytes,
                                "PT_LOAD segments exceed the 64 MiB memory budget");
             }
 
-            memory_end = std::max(memory_end, segment_end);
             segments.push_back(segment);
         }
 
@@ -219,21 +219,85 @@ ProgramLoadResult load_elf32_arm(const std::vector<std::uint8_t>& bytes,
                            "ELF entry must be word-aligned inside an executable PT_LOAD");
         }
 
-        ProgramImage candidate(static_cast<std::size_t>(memory_end), entry);
+        std::map<std::uint64_t, Permission> page_permissions;
+        for (const LoadSegment& segment : segments) {
+            if (segment.memory_size == 0) {
+                continue;
+            }
+            const std::uint64_t begin =
+                static_cast<std::uint64_t>(segment.virtual_address) &
+                ~(AddressSpace::page_size - 1U);
+            const std::uint64_t end =
+                ((static_cast<std::uint64_t>(segment.virtual_address) +
+                  segment.memory_size + AddressSpace::page_size - 1U) /
+                 AddressSpace::page_size) * AddressSpace::page_size;
+            Permission permissions = Permission::none;
+            if ((segment.flags & kPfRead) != 0) permissions = permissions | Permission::read;
+            if ((segment.flags & kPfWrite) != 0) permissions = permissions | Permission::write;
+            if ((segment.flags & kPfExecute) != 0) permissions = permissions | Permission::execute;
+            for (std::uint64_t page = begin; page < end; page += AddressSpace::page_size) {
+                auto inserted = page_permissions.emplace(page, permissions);
+                if (!inserted.second) {
+                    inserted.first->second = inserted.first->second | permissions;
+                }
+            }
+        }
+
+        std::vector<std::tuple<std::uint32_t, std::uint64_t, Permission>> mappings;
+        for (auto page = page_permissions.begin(); page != page_permissions.end();) {
+            const std::uint64_t begin = page->first;
+            const Permission permissions = page->second;
+            std::uint64_t end = begin + AddressSpace::page_size;
+            auto next = std::next(page);
+            while (next != page_permissions.end() && next->first == end &&
+                   next->second == permissions) {
+                end += AddressSpace::page_size;
+                ++next;
+            }
+            mappings.emplace_back(static_cast<std::uint32_t>(begin), end - begin,
+                                  permissions);
+            page = next;
+        }
+
+        ProgramImage candidate;
+        candidate.entry_point = entry;
+        for (const auto& mapping : mappings) {
+            const auto base = std::get<0>(mapping);
+            const auto size = std::get<1>(mapping);
+            const Permission final_permissions = std::get<2>(mapping);
+            const Permission loading_permissions = final_permissions | Permission::write;
+            const AddressSpaceStatus mapped =
+                candidate.memory.map(base, size, loading_permissions);
+            if (!mapped) {
+                if (mapped.error.reason == AddressSpaceErrorReason::allocation_failure) {
+                    return failure(ProgramLoadStatus::allocation_failed,
+                                   "not enough memory to map ELF segments");
+                }
+                return failure(ProgramLoadStatus::memory_limit_exceeded,
+                               "ELF mapped regions exceed address-space limits");
+            }
+        }
         for (const LoadSegment& segment : segments) {
             for (std::uint32_t byte = 0; byte < segment.file_size; ++byte) {
                 const std::uint32_t address = segment.virtual_address + byte;
-                if (!candidate.memory.write8(
-                        address, bytes[static_cast<std::size_t>(segment.file_offset) + byte])) {
+                if (!candidate.memory.write8(address, bytes[
+                        static_cast<std::size_t>(segment.file_offset) + byte])) {
                     return failure(ProgramLoadStatus::invalid_load_segment,
                                    "validated PT_LOAD could not be copied into memory");
                 }
             }
         }
+        for (const auto& mapping : mappings) {
+            if (!candidate.memory.protect(std::get<0>(mapping), std::get<1>(mapping),
+                                          std::get<2>(mapping))) {
+                return failure(ProgramLoadStatus::invalid_load_segment,
+                               "validated PT_LOAD permissions could not be applied");
+            }
+        }
 
         ProgramLoadResult result{ProgramLoadStatus::success,
                                  "ELF32 ARM program loaded", entry,
-                                 static_cast<std::size_t>(memory_end)};
+                                 static_cast<std::size_t>(candidate.memory.mapped_bytes())};
         out = std::move(candidate);
         return result;
     } catch (const std::bad_alloc&) {
@@ -321,7 +385,7 @@ bool Session::get_register(std::size_t index, std::uint32_t& value) const noexce
     return loaded_ && cpu_.get_register(index, value);
 }
 
-const Memory* Session::memory() const noexcept {
+const AddressSpace* Session::memory() const noexcept {
     return loaded_ ? &program_.memory : nullptr;
 }
 

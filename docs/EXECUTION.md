@@ -61,3 +61,15 @@ AddressSpace independente adicionado: regiões alinhadas a 4 KiB, mapeamento esp
 
 Revisão inicial corrigiu overflow uint64 em pedido de mapeamento e suprimiu movimento implícito com metadados inconsistentes. Runner NDK/ADB executou quatro suítes no aparelho Android: CPU, ELF/sessão, AddressSpace e plataforma, todas aprovadas. Não foi necessária atualização do APK para executar esses testes nativos; o aplicativo instalado mantém os diagnósticos existentes.
 Revisão Sol low: cópia por atribuição poderia deixar contabilidade inconsistente se a alocação falhasse. Como o módulo é propriedade da sessão, cópia e movimento estão desabilitados explicitamente. As quatro suítes foram repetidas e aprovadas após a correção.
+
+## CPU ligada ao AddressSpace
+
+`Cpu::step/run(AddressSpace&)` agora buscam instruções em páginas executáveis e aplicam permissão de leitura ou escrita aos acessos LDR/STR. O carregador ELF mapeia páginas em endereços virtuais reais e aplica flags R/W/X depois de copiar os segmentos; regiões usadas por mais de um segmento recebem a união das permissões da página. Isso é uma regra de carregamento experimental, não o mapa de memória do 3DS.
+
+O overload `Memory&` permanece para o diagnóstico JNI original. O APK atualizado compilou para arm64-v8a/x86_64 e foi reinstalado no Redmi 13C. As quatro suítes aprovadas são da etapa anterior; ainda não foram repetidas com a CPU e o carregador ligados ao `AddressSpace`.
+
+## Revisão e compilação da integração
+
+Sol low identificou usos antigos de `Memory::size_bytes()` no teste do carregador; foram substituídos por `AddressSpace::mapped_bytes()`. O caso de endereço alto foi atualizado para confirmar mapeamento esparso. Falhas de alocação do mapa agora são traduzidas ao status ELF correto. A movimentação transfere regiões por swap e deixa a origem vazia.
+
+`scripts/check-native.ps1 -BuildOnly` compilou os quatro executáveis de teste. Não executei as suítes nesta etapa. `assembleDebug` compilou arm64-v8a e x86_64, e `adb install -r` foi concluído com sucesso no Redmi 13C.

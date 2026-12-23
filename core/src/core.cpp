@@ -12,6 +12,16 @@ constexpr std::uint32_t kOverflowFlag = 1U << 28U;
 constexpr std::uint32_t kNzcvMask =
     kNegativeFlag | kZeroFlag | kCarryFlag | kOverflowFlag;
 
+bool fetch_instruction(Memory& memory, std::uint32_t address,
+                       std::uint32_t& instruction) noexcept {
+    return memory.read32(address, instruction);
+}
+
+bool fetch_instruction(AddressSpace& memory, std::uint32_t address,
+                       std::uint32_t& instruction) noexcept {
+    return static_cast<bool>(memory.fetch32(address, instruction));
+}
+
 std::uint32_t rotate_right(std::uint32_t value, unsigned amount) noexcept {
     if (amount == 0) {
         return value;
@@ -156,9 +166,18 @@ bool Cpu::set_register(std::size_t index, std::uint32_t value) noexcept {
 }
 
 StepResult Cpu::step(Memory& memory) noexcept {
+    return step_impl(memory);
+}
+
+StepResult Cpu::step(AddressSpace& memory) noexcept {
+    return step_impl(memory);
+}
+
+template <typename BackingMemory>
+StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
     const std::uint32_t address = program_counter_;
     std::uint32_t instruction = 0;
-    if ((address & 3U) != 0 || !memory.read32(address, instruction)) {
+    if ((address & 3U) != 0 || !fetch_instruction(memory, address, instruction)) {
         return {StepStatus::memory_fault, address, 0};
     }
 
@@ -316,6 +335,15 @@ StepResult Cpu::step(Memory& memory) noexcept {
 }
 
 RunResult Cpu::run(Memory& memory, std::size_t max_steps) noexcept {
+    return run_impl(memory, max_steps);
+}
+
+RunResult Cpu::run(AddressSpace& memory, std::size_t max_steps) noexcept {
+    return run_impl(memory, max_steps);
+}
+
+template <typename BackingMemory>
+RunResult Cpu::run_impl(BackingMemory& memory, std::size_t max_steps) noexcept {
     std::size_t steps_executed = 0;
     while (steps_executed < max_steps) {
         const StepResult result = step(memory);

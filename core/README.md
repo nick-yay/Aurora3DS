@@ -1,27 +1,13 @@
 # Núcleo Aurora3DS
 
-Biblioteca C++17 sem dependências externas, alvo CMake `aurora_core`. Implementação experimental: não executa jogos 3DS.
+Biblioteca C++17 sem dependências externas, alvo CMake `aurora_core`.
 
-## CPU e memória
+`Memory` é o vetor little-endian limitado mantido para o diagnóstico JNI legado. O caminho de programas ELF usa `<aurora/address_space.hpp>`: `AddressSpace` fornece regiões esparsas de 4 KiB, limite de 64 MiB de backing e permissões R/W/X. Mapeamentos, remoções e alterações de permissões atuam sobre regiões inteiras. A CPU usa o espaço passado pelo chamador; a sessão é dona única do seu espaço.
 
-`<aurora/core.hpp>` fornece `Memory`, `Cpu`, resultados de passo e execução.
+`Cpu::step(AddressSpace&)` busca somente em regiões executáveis via `fetch32`; LDR/LDRB verificam leitura e STR/STRB verificam escrita. O overload `Memory&` continua disponível para o exercício JNI antigo. O subconjunto de instruções continua ARM state: condições/NZCV, operações imediatas, B/BL e transferências byte/palavra com offset imediato. Thumb, VFP e várias formas de registrador ainda faltam.
 
-A memória é um vetor de bytes little-endian, com acessos limitados. Não representa ainda o mapa virtual do 3DS. Leituras inválidas preservam a saída; escritas inválidas preservam a memória. Fetch ARM exige alinhamento de quatro bytes.
+O carregador estático ELF32 ARM mapeia segmentos pelos endereços virtuais. Alinha mapeamentos a páginas, carrega os bytes e aplica as permissões ELF depois da carga. Segmentos que compartilham página usam a união das permissões dessa página. A sessão executa por orçamento e pausa/retoma, mas ainda não modela tempo, threads, chamadas de sistema ou dispositivos 3DS.
 
-CPU: r0–r14, PC separado e flags NZCV consultáveis por `cpsr()`. `reset()` limpa registradores e flags. `step(Memory&)` e `run(Memory&, orçamento)` permitem escritas do programa e retornam erro no primeiro opcode ou acesso sem suporte.
+O APK foi compilado para arm64-v8a e x86_64 com essa integração e reinstalado no Redmi 13C. As quatro suítes da etapa anterior passaram no telefone; elas ainda precisam ser executadas novamente contra esta versão ligada ao espaço de endereços.
 
-Subconjunto desta entrega: condições ARM, MOV/ADD/SUB/CMP/AND/ORR/EOR/BIC/MVN imediatos, flags, B/BL e LDR/STR/LDRB/STRB com offset imediato no subconjunto documentado pelo código. Instruções que falham na condição avançam sem executar seu efeito. PC como operando/destino, formas traduzidas e combinações imprevisíveis ficam explicitamente sem suporte. Thumb, VFP, kernel e dispositivos ainda não implementados.
-
-## Programas e sessão
-
-`<aurora/program.hpp>` acrescenta carregamento ELF32 ARM estático e sessão síncrona por orçamento. O carregador se destina a fixtures próprias: não aceita um arquivo de jogo 3DS como ELF.
-
-Os limites exatos e estados ficam declarados no header. A memória linear limitada é temporária; suporte a endereços virtuais altos e permissões de execução em tempo de execução exige o `AddressSpace` planejado no lote B.
-
-Sessão possui um único proprietário; os métodos não são seguros para chamadas concorrentes. Interface Android deve serializar acesso. Orçamento de instruções não é tempo emulado do 3DS nem métrica de desempenho de jogos.
-
-## Testes
-
-Configurar raiz com `-DAURORA_BUILD_TESTS=ON`, compilar e executar CTest. Os testes cobrem CPU, plataforma, ELF e sessão. O build do APK confirma compilação cruzada, mas não substitui execução desses testes.
-
-Plano completo: `docs/PERSONA_Q_IMPLEMENTATION.md`. Evidências: `docs/EXECUTION.md`.
+Para compilar o aplicativo, use o SDK/NDK indicado em `android/app/build.gradle.kts`. Para executar os testes nativos via CTest ou no telefone autorizado, veja `../README.md` e `../scripts/check-native.ps1`.

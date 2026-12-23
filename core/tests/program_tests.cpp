@@ -99,8 +99,8 @@ void test_loads_arm_elf_and_zero_fills_bss() {
           "success status is returned");
     check(result.entry_point == 0x1000 && image.entry_point == 0x1000,
           "entry point is retained");
-    check(result.memory_size == 0x100C && image.memory.size_bytes() == 0x100C,
-          "linear memory covers the loaded segment");
+    check(result.memory_size == 4096 && image.memory.mapped_bytes() == 4096,
+          "segment is mapped at a sparse page-aligned guest address");
 
     std::uint32_t instruction = 0;
     check(image.memory.read32(0x1000, instruction) && instruction == 0xE3A00007U,
@@ -190,9 +190,16 @@ void test_rejects_invalid_elf_shapes() {
     Bytes high_address = valid;
     put32(high_address, kProgramHeaderOffset + 8,
           static_cast<std::uint32_t>(aurora::kMaxProgramMemoryBytes));
-    check(aurora::load_elf32_arm(high_address, image).status ==
-              aurora::ProgramLoadStatus::memory_limit_exceeded,
-          "virtual address beyond linear-memory cap is rejected");
+    put32(high_address, 24,
+          static_cast<std::uint32_t>(aurora::kMaxProgramMemoryBytes));
+    const auto sparse_load = aurora::load_elf32_arm(high_address, image);
+    std::uint32_t high_instruction = 0;
+    check(static_cast<bool>(sparse_load) &&
+              image.memory.fetch32(
+                  static_cast<std::uint32_t>(aurora::kMaxProgramMemoryBytes),
+                  high_instruction) &&
+              high_instruction == 0xE3A00007U,
+          "ELF segment loads at a high sparse virtual address");
 
     SegmentFixture non_executable;
     non_executable.flags = 4;
@@ -234,13 +241,13 @@ void test_overlap_detection_and_transactional_output() {
     const Bytes valid = make_elf({SegmentFixture{}});
     check(static_cast<bool>(aurora::load_elf32_arm(valid, image)),
           "initial image loads before transactional failure check");
-    const std::size_t old_memory_size = image.memory.size_bytes();
+    const std::uint64_t old_memory_size = image.memory.mapped_bytes();
     const std::uint32_t old_entry = image.entry_point;
     Bytes invalid = valid;
     invalid[0] = 0;
     const aurora::ProgramLoadResult failed = aurora::load_elf32_arm(invalid, image);
     check(!static_cast<bool>(failed), "bad replacement image fails");
-    check(image.entry_point == old_entry && image.memory.size_bytes() == old_memory_size,
+    check(image.entry_point == old_entry && image.memory.mapped_bytes() == old_memory_size,
           "failed loader call leaves prior output image intact");
 }
 
@@ -259,8 +266,8 @@ void test_session_commands_and_failed_load_preservation() {
     check(session.state() == aurora::SessionState::ready,
           "successful load enters ready state");
     check(session.program_counter() == 0x1000, "load initializes PC to entry");
-    check(session.memory() != nullptr && session.memory()->size_bytes() == 0x100C,
-          "loaded session exposes bounded memory view");
+    check(session.memory() != nullptr && session.memory()->mapped_bytes() == 4096,
+          "loaded session exposes sparse memory view");
 
     check(session.start(), "ready session starts");
     check(!session.start(), "running session does not start twice");
@@ -316,6 +323,7 @@ void test_session_commands_and_failed_load_preservation() {
 
 void test_stop_restart_preserves_guest_memory() {
     SegmentFixture segment;
+    segment.flags = 7;
     segment.memory_size = 20;
     segment.data = {
         0x07, 0x00, 0xA0, 0xE3,  // MOV r0, #7

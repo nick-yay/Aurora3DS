@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace aurora {
@@ -82,6 +83,20 @@ public:
     // A session owns this mapping; cloning needs an explicit transactional API.
     AddressSpace(const AddressSpace&) = delete;
     AddressSpace& operator=(const AddressSpace&) = delete;
+    AddressSpace(AddressSpace&& other)
+        : mapped_bytes_(other.mapped_bytes_) {
+        regions_.swap(other.regions_);
+        other.mapped_bytes_ = 0;
+    }
+    AddressSpace& operator=(AddressSpace&& other) {
+        if (this != &other) {
+            regions_.clear();
+            regions_.swap(other.regions_);
+            mapped_bytes_ = other.mapped_bytes_;
+            other.mapped_bytes_ = 0;
+        }
+        return *this;
+    }
 
     AddressSpaceStatus map(std::uint32_t base, std::uint64_t size,
                            Permission permissions);
