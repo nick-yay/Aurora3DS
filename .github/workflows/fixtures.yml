@@ -1,0 +1,25 @@
+name: Guest fixtures
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "core/fixtures/ctru_demo/main.c"
+      - "core/fixtures/ctru_demo/build.sh"
+      - ".github/workflows/fixtures.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ctru-demo:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh core/fixtures/ctru_demo/build.sh out
+      - run: dkp-pacman -Q | tee out/packages.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ctru-demo
+          path: out
