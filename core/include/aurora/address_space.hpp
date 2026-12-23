@@ -115,6 +115,9 @@ public:
     AddressSpaceStatus write32(std::uint32_t address, std::uint32_t value) noexcept;
     AddressSpaceStatus fetch32(std::uint32_t address, std::uint32_t& instruction) const noexcept;
 
+    // Lets multi-word stores validate the whole range before changing memory.
+    bool can_write(std::uint32_t address, std::uint64_t size) const noexcept;
+
     std::uint64_t mapped_bytes() const noexcept;
 
 private:
@@ -149,4 +152,3 @@ private:
 };
 
 }  // namespace aurora
-

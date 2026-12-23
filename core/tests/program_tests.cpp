@@ -21,7 +21,8 @@ struct SegmentFixture {
     std::uint32_t memory_size = 12;
     std::uint32_t flags = 5;
     std::uint32_t alignment = 4;
-    Bytes data{0x07, 0x00, 0xA0, 0xE3, 0x00, 0x00, 0x00, 0xEF};
+    // MOV r0, #7; UDF #0, which the architecture keeps permanently undefined.
+    Bytes data{0x07, 0x00, 0xA0, 0xE3, 0xF0, 0x00, 0xF0, 0xE7};
 };
 
 void check(bool condition, const char* message) {

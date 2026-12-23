@@ -314,14 +314,14 @@ void test_unsupported_instruction_and_memory_fault() {
     check(memory.write32(0, 0xE3E10007U), "write MVN with invalid fixed Rn field");
     check(malformed_cpu.step(memory).status == aurora::StepStatus::unsupported_instruction,
           "MVN rejects a nonzero fixed Rn field");
-    check(memory.write32(0, 0xE7900001U), "write unsupported register-offset LDR");
+    check(memory.write32(0, 0xE7F000F0U), "write permanently undefined UDF");
 
     aurora::Cpu cpu;
     cpu.reset();
     const aurora::StepResult unsupported = cpu.step(memory);
     check(unsupported.status == aurora::StepStatus::unsupported_instruction,
           "unsupported instruction is trapped");
-    check(unsupported.address == 0 && unsupported.instruction == 0xE7900001U,
+    check(unsupported.address == 0 && unsupported.instruction == 0xE7F000F0U,
           "unsupported trap includes its address and word");
     check(cpu.program_counter() == 0, "unsupported trap leaves PC unchanged");
 
@@ -355,6 +355,52 @@ void test_register_bounds_and_zero_step_run() {
     check(result.address == 0 && result.instruction == 0, "zero-budget result reports current PC");
 }
 
+void test_supervisor_call_event() {
+    aurora::Memory memory(16);
+    check(memory.write32(0, 0x0F000005U), "write SVCEQ #5");
+    check(memory.write32(4, 0xEF123456U), "write SVC #0x123456");
+    check(memory.write32(8, 0xE3A00007U), "write MOV after SVC");
+    aurora::Cpu cpu;
+    cpu.reset();
+
+    const aurora::RunResult call = cpu.run(memory, 10);
+    check(call.status == aurora::RunStatus::supervisor_call && call.address == 4 &&
+              (call.instruction & 0x00FFFFFFU) == 0x123456U,
+          "SVC stops the run and reports its address and number");
+    check(call.steps_executed == 2, "a skipped SVC and a taken SVC both count");
+    check(cpu.program_counter() == 8, "SVC leaves PC at the next instruction");
+    check(cpu.run(memory, 1).status == aurora::RunStatus::step_limit_reached,
+          "execution resumes after SVC");
+    std::uint32_t value = 0;
+    check(cpu.get_register(0, value) && value == 7, "resumed instruction executed");
+}
+
+void test_cpu_state_switch() {
+    aurora::Memory memory(8);
+    check(memory.write32(0, 0xE2900001U), "write ADDS r0, r0, #1");
+    check(memory.write32(4, 0xE2900001U), "write second ADDS");
+    aurora::Cpu cpu;
+    cpu.reset();
+    check(cpu.set_register(0, 0xFFFFFFFFU) && cpu.set_register(14, 0x1234U),
+          "set first context");
+    check(cpu.step(memory).status == aurora::StepStatus::executed, "run first context");
+    const aurora::CpuState first = cpu.save_state();
+
+    aurora::CpuState second;
+    second.registers[0] = 5;
+    second.cpsr = 0x9000001FU;
+    cpu.load_state(second);
+    check(cpu.cpsr() == 0x90000000U, "only modelled CPSR bits are restored");
+    check(cpu.step(memory).status == aurora::StepStatus::executed, "run second context");
+
+    cpu.load_state(first);
+    std::uint32_t r0 = 1;
+    std::uint32_t lr = 0;
+    check(cpu.get_register(0, r0) && cpu.get_register(14, lr) && r0 == 0 &&
+              lr == 0x1234U && cpu.program_counter() == 4 && cpu.cpsr() == 0x60000000U,
+          "first context survives running another one");
+}
+
 }  // namespace
 
 int main() {
@@ -362,6 +408,8 @@ int main() {
     test_mov_add_and_rotated_immediate();
     test_immediate_data_processing_and_flags();
     test_operand2_shifts_and_carry();
+    test_supervisor_call_event();
+    test_cpu_state_switch();
     test_register_operand_arithmetic_and_rejected_forms();
     test_all_condition_codes();
     test_branch_link_and_conditional_skip();

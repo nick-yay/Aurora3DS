@@ -363,6 +363,9 @@ std::optional<RunResult> Session::run_for(std::size_t max_instructions) noexcept
         return std::nullopt;
     }
     last_result_ = cpu_.run(program_.memory, max_instructions);
+    if (last_result_->status == RunStatus::supervisor_call) {
+        last_result_->status = RunStatus::unsupported_supervisor_call;
+    }
     if (last_result_->status != RunStatus::step_limit_reached) {
         state_ = SessionState::faulted;
     }

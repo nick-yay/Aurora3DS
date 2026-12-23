@@ -253,6 +253,10 @@ bool Memory::write32(std::uint32_t address, std::uint32_t value) noexcept {
     return true;
 }
 
+bool Memory::can_write(std::uint32_t address, std::size_t size) const noexcept {
+    return contains(address, size);
+}
+
 void Cpu::reset(std::uint32_t entry_point) noexcept {
     registers_.fill(0);
     program_counter_ = entry_point;
@@ -283,6 +287,16 @@ bool Cpu::set_register(std::size_t index, std::uint32_t value) noexcept {
     return true;
 }
 
+CpuState Cpu::save_state() const noexcept {
+    return {registers_, program_counter_, cpsr_};
+}
+
+void Cpu::load_state(const CpuState& state) noexcept {
+    registers_ = state.registers;
+    program_counter_ = state.program_counter;
+    cpsr_ = state.cpsr & kNzcvMask;
+}
+
 StepResult Cpu::step(Memory& memory) noexcept {
     return step_impl(memory);
 }
@@ -306,6 +320,11 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
     if (!condition_passed(condition, cpsr_)) {
         program_counter_ = address + 4U;
         return {StepStatus::executed, address, instruction};
+    }
+
+    if ((instruction & 0x0F000000U) == 0x0F000000U) {
+        program_counter_ = address + 4U;
+        return {StepStatus::supervisor_call, address, instruction};
     }
 
     // ARM B and BL use PC+8 as their branch base. BL writes the return
@@ -476,10 +495,12 @@ RunResult Cpu::run_impl(BackingMemory& memory, std::size_t max_steps) noexcept {
                     result.address, result.instruction};
         }
         ++steps_executed;
+        if (result.status == StepStatus::supervisor_call) {
+            return {RunStatus::supervisor_call, steps_executed,
+                    result.address, result.instruction};
+        }
     }
     return {RunStatus::step_limit_reached, steps_executed, program_counter_, 0};
 }
 
 }  // namespace aurora
-
-

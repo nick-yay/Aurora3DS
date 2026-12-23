@@ -20,6 +20,7 @@ public:
     bool write8(std::uint32_t address, std::uint8_t value) noexcept;
     bool read32(std::uint32_t address, std::uint32_t& value) const noexcept;
     bool write32(std::uint32_t address, std::uint32_t value) noexcept;
+    bool can_write(std::uint32_t address, std::size_t size) const noexcept;
 
 private:
     bool contains(std::uint32_t address, std::size_t length) const noexcept;
@@ -31,6 +32,9 @@ enum class StepStatus {
     executed,
     unsupported_instruction,
     memory_fault,
+    // An SVC executed: `address` names it and the program counter already points
+    // to the following instruction.
+    supervisor_call,
 };
 
 struct StepResult {
@@ -43,6 +47,14 @@ enum class RunStatus {
     step_limit_reached,
     unsupported_instruction,
     memory_fault,
+    // Returned by Cpu::run only; the kernel consumes supervisor calls.
+    supervisor_call,
+    // The statuses below come from the kernel or session, never from Cpu::run.
+    process_exited,
+    guest_break,
+    deadlock,
+    unsupported_supervisor_call,
+    kernel_failure,
 };
 
 struct RunResult {
@@ -50,6 +62,13 @@ struct RunResult {
     std::size_t steps_executed;
     std::uint32_t address;
     std::uint32_t instruction;
+};
+
+// Architectural state of one guest thread.
+struct CpuState {
+    std::array<std::uint32_t, 15> registers{};
+    std::uint32_t program_counter = 0;
+    std::uint32_t cpsr = 0;
 };
 
 // Small ARM-state interpreter. It models r0-r14, a separate program counter,
@@ -63,6 +82,10 @@ public:
     std::uint32_t cpsr() const noexcept;
     bool get_register(std::size_t index, std::uint32_t& value) const noexcept;
     bool set_register(std::size_t index, std::uint32_t value) noexcept;
+
+    CpuState save_state() const noexcept;
+    // Only the NZCV bits of `state.cpsr` are modelled; the others are dropped.
+    void load_state(const CpuState& state) noexcept;
 
     StepResult step(Memory& memory) noexcept;
     StepResult step(AddressSpace& memory) noexcept;

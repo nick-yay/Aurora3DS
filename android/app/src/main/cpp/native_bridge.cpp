@@ -73,6 +73,14 @@ public:
         case aurora::RunStatus::memory_fault:
             message << "Falha de memória em " << hex(result.address) << ".";
             break;
+        case aurora::RunStatus::supervisor_call:
+        case aurora::RunStatus::process_exited:
+        case aurora::RunStatus::guest_break:
+        case aurora::RunStatus::deadlock:
+        case aurora::RunStatus::unsupported_supervisor_call:
+        case aurora::RunStatus::kernel_failure:
+            message << "Parada inesperada em " << hex(result.address) << ".";
+            break;
         }
         return message.str();
     }

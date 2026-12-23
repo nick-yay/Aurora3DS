@@ -309,9 +309,13 @@ AddressSpaceStatus AddressSpace::fetch32(std::uint32_t address,
                        AddressSpaceAccessKind::fetch);
 }
 
+bool AddressSpace::can_write(std::uint32_t address, std::uint64_t size) const noexcept {
+    return static_cast<bool>(validate_access(address, size, Permission::write,
+                                             AddressSpaceAccessKind::write));
+}
+
 std::uint64_t AddressSpace::mapped_bytes() const noexcept {
     return mapped_bytes_;
 }
 
 }  // namespace aurora
-
