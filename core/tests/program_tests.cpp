@@ -267,7 +267,10 @@ void test_session_commands_and_failed_load_preservation() {
     check(session.state() == aurora::SessionState::ready,
           "successful load enters ready state");
     check(session.program_counter() == 0x1000, "load initializes PC to entry");
-    check(session.memory() != nullptr && session.memory()->mapped_bytes() == 4096,
+    check(session.memory() != nullptr &&
+              session.memory()->mapped_bytes() ==
+                  4096 + aurora::Session::main_stack_bytes &&
+              loaded.memory_size == session.memory()->mapped_bytes(),
           "loaded session exposes sparse memory view");
 
     check(session.start(), "ready session starts");
@@ -351,6 +354,48 @@ void test_stop_restart_preserves_guest_memory() {
           "reload restores zero-initialized BSS");
 }
 
+void test_session_stack_and_exit() {
+    SegmentFixture segment;
+    segment.memory_size = 16;
+    segment.data = {
+        0x07, 0x00, 0xA0, 0xE3,  // MOV r0, #7
+        0x01, 0x00, 0x2D, 0xE9,  // PUSH {r0}
+        0x03, 0x00, 0x00, 0xEF   // SVC 0x03 (ExitProcess)
+    };
+    constexpr std::uint32_t top = aurora::Session::main_stack_top;
+    aurora::Session session;
+    check(static_cast<bool>(session.load(make_elf({segment}))), "load exiting program");
+    std::uint32_t value = 0;
+    check(session.get_register(13, value) && value == top,
+          "main thread starts at the top of its stack");
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        check(session.start(), "start or restart an exiting program");
+        const auto result = session.run_for(100);
+        check(result && result->status == aurora::RunStatus::process_exited &&
+                  result->steps_executed == 3 && result->address == 0x1008,
+              "guest exit is reported with its address");
+        check(session.state() == aurora::SessionState::exited && !session.run_for(1),
+              "an exited session does not run");
+        check(session.memory()->read32(top - 4U, value) && value == 7,
+              "program used the mapped stack");
+    }
+
+    SegmentFixture colliding = segment;
+    colliding.virtual_address = top - 0x1000U;
+    check(session.load(make_elf({colliding}, top - 0x1000U)).status ==
+              aurora::ProgramLoadStatus::overlapping_segments,
+          "ELF over the main stack is rejected");
+    SegmentFixture filling = segment;
+    filling.memory_size = static_cast<std::uint32_t>(aurora::kMaxProgramMemoryBytes);
+    check(session.load(make_elf({filling})).status ==
+              aurora::ProgramLoadStatus::memory_limit_exceeded,
+          "ELF that leaves no room for the stack is rejected");
+    check(session.state() == aurora::SessionState::exited &&
+              session.program_counter() == 0x100C && session.start(),
+          "rejected loads preserve the previous program");
+}
+
 }  // namespace
 
 int main() {
@@ -359,6 +404,7 @@ int main() {
     test_overlap_detection_and_transactional_output();
     test_session_commands_and_failed_load_preservation();
     test_stop_restart_preserves_guest_memory();
+    test_session_stack_and_exit();
     std::cout << "All aurora program tests passed.\n";
     return EXIT_SUCCESS;
 }

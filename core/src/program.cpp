@@ -313,20 +313,47 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
         return result;
     }
 
+    const AddressSpaceStatus stack = candidate.memory.map(
+        main_stack_top - main_stack_bytes, main_stack_bytes,
+        Permission::read | Permission::write);
+    if (!stack) {
+        switch (stack.error.reason) {
+        case AddressSpaceErrorReason::overlap:
+            return failure(ProgramLoadStatus::overlapping_segments,
+                           "ELF segments overlap the main thread stack");
+        case AddressSpaceErrorReason::allocation_failure:
+            return failure(ProgramLoadStatus::allocation_failed,
+                           "not enough memory for the main thread stack");
+        default:
+            return failure(ProgramLoadStatus::memory_limit_exceeded,
+                           "no address space left for the main thread stack");
+        }
+    }
+
+    std::unique_ptr<Kernel> kernel;
+    try {
+        kernel = std::make_unique<Kernel>();
+    } catch (const std::bad_alloc&) {
+    }
+    if (!kernel || !kernel->reset(candidate.entry_point, main_stack_top)) {
+        return failure(ProgramLoadStatus::allocation_failed,
+                       "not enough memory for the kernel state");
+    }
+
+    result.memory_size = static_cast<std::size_t>(candidate.memory.mapped_bytes());
     program_ = std::move(candidate);
-    loaded_ = true;
-    cpu_.reset(program_.entry_point);
+    kernel_ = std::move(kernel);
     state_ = SessionState::ready;
     last_result_.reset();
     return result;
 }
 
 bool Session::start() noexcept {
-    if (!loaded_ || state_ == SessionState::running ||
-        state_ == SessionState::paused) {
+    if (!kernel_ || state_ == SessionState::running ||
+        state_ == SessionState::paused ||
+        !kernel_->reset(program_.entry_point, main_stack_top)) {
         return false;
     }
-    cpu_.reset(program_.entry_point);
     last_result_.reset();
     state_ = SessionState::running;
     return true;
@@ -349,10 +376,9 @@ bool Session::resume() noexcept {
 }
 
 bool Session::stop() noexcept {
-    if (!loaded_) {
+    if (!kernel_ || !kernel_->reset(program_.entry_point, main_stack_top)) {
         return false;
     }
-    cpu_.reset(program_.entry_point);
     last_result_.reset();
     state_ = SessionState::stopped;
     return true;
@@ -362,11 +388,10 @@ std::optional<RunResult> Session::run_for(std::size_t max_instructions) noexcept
     if (state_ != SessionState::running) {
         return std::nullopt;
     }
-    last_result_ = cpu_.run(program_.memory, max_instructions);
-    if (last_result_->status == RunStatus::supervisor_call) {
-        last_result_->status = RunStatus::unsupported_supervisor_call;
-    }
-    if (last_result_->status != RunStatus::step_limit_reached) {
+    last_result_ = kernel_->run(program_.memory, max_instructions);
+    if (last_result_->status == RunStatus::process_exited) {
+        state_ = SessionState::exited;
+    } else if (last_result_->status != RunStatus::step_limit_reached) {
         state_ = SessionState::faulted;
     }
     return last_result_;
@@ -381,15 +406,28 @@ const std::optional<RunResult>& Session::last_result() const noexcept {
 }
 
 std::uint32_t Session::program_counter() const noexcept {
-    return cpu_.program_counter();
+    return kernel_ ? kernel_->visible_state().program_counter : 0;
 }
 
 bool Session::get_register(std::size_t index, std::uint32_t& value) const noexcept {
-    return loaded_ && cpu_.get_register(index, value);
+    if (!kernel_) {
+        return false;
+    }
+    const CpuState state = kernel_->visible_state();
+    if (index >= state.registers.size()) {
+        return false;
+    }
+    value = state.registers[index];
+    return true;
+}
+
+const std::string& Session::debug_output() const noexcept {
+    static const std::string empty;
+    return kernel_ ? kernel_->debug_output() : empty;
 }
 
 const AddressSpace* Session::memory() const noexcept {
-    return loaded_ ? &program_.memory : nullptr;
+    return kernel_ ? &program_.memory : nullptr;
 }
 
 }  // namespace aurora

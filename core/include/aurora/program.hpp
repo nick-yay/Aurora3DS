@@ -1,9 +1,11 @@
 #pragma once
 
 #include <aurora/core.hpp>
+#include <aurora/kernel.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -65,37 +67,48 @@ enum class SessionState {
     paused,
     stopped,
     faulted,
+    exited,
 };
 
 // Synchronous session owner. The caller must serialize access from one thread.
 class Session final {
 public:
+    // The main thread's stack is a project choice, not a 3DS-defined layout.
+    static constexpr std::uint32_t main_stack_top = 0x10000000;
+    static constexpr std::uint32_t main_stack_bytes = 32U * 1024U;
+
+    // Maps the ELF and the main stack. A failure, including an ELF that
+    // overlaps the stack, keeps the previously loaded program.
     ProgramLoadResult load(const std::vector<std::uint8_t>& bytes);
 
-    // Start (also from stopped/faulted) resets CPU and last result, retaining
-    // current guest memory. Reload the ELF to restore its initial memory.
+    // Start (also from stopped/faulted/exited) recreates the kernel state and
+    // clears the last result, retaining current guest memory. Reload the ELF to
+    // restore its initial memory.
     bool start() noexcept;
     bool pause() noexcept;
     bool resume() noexcept;
-    // Stop resets CPU and last result, but retains loaded/written guest memory.
+    // Stop does the same without running, and also retains loaded/written guest memory.
     bool stop() noexcept;
 
     // Returns no result unless the session was running. A budget-exhausted
-    // result leaves it running; an interpreter fault moves it to faulted.
+    // result leaves it running, a guest exit moves it to exited, and any other
+    // status moves it to faulted.
     std::optional<RunResult> run_for(std::size_t max_instructions) noexcept;
 
     SessionState state() const noexcept;
     const std::optional<RunResult>& last_result() const noexcept;
+    // Registers of the current guest thread or, without one, of the last that ran.
     std::uint32_t program_counter() const noexcept;
     bool get_register(std::size_t index, std::uint32_t& value) const noexcept;
+    // Guest debug messages since the last load, start, or stop.
+    const std::string& debug_output() const noexcept;
     const AddressSpace* memory() const noexcept;
 
 private:
     ProgramImage program_;
-    Cpu cpu_;
+    std::unique_ptr<Kernel> kernel_;  // Set once a program is loaded.
     SessionState state_ = SessionState::empty;
     std::optional<RunResult> last_result_;
-    bool loaded_ = false;
 };
 
 }  // namespace aurora
