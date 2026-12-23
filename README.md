@@ -6,10 +6,10 @@ Projeto experimental para uma futura implementação Android de Nintendo 3DS. O 
 
 ## Estado atual
 
-- `core/`: biblioteca C++17 com memória mapeada esparsa R/W/X e interpretador ARM pequeno. Implementa condições/NZCV, operações imediatas MOV/ADD/SUB/CMP/AND/ORR/EOR/BIC/MVN, B/BL e acessos byte/palavra por offset imediato no subconjunto suportado.
+- `core/`: biblioteca C++17 com memória mapeada esparsa R/W/X e interpretador ARM pequeno. Implementa condições/NZCV, MOV/ADD/SUB/CMP/AND/ORR/EOR/BIC/MVN com imediato rotacionado ou registrador deslocado (LSL/LSR/ASR/ROR/RRX), B/BL e acessos byte/palavra por offset imediato no subconjunto suportado.
 - `platform/`: armazenamento de pixels para telas de 400 × 240 e 320 × 240, estado de botões/toque e uma fila limitada de amostras de áudio. Essas estruturas não renderizam gráficos nem produzem áudio.
 - `android/`: aplicativo de diagnóstico com dois painéis vazios, controles táteis demonstrativos e chamadas JNI para executar duas instruções no núcleo C++.
-- Os testes nativos cobrem os comportamentos implementados e seus limites. O carregador ELF32 ARM mapeia segmentos pelos endereços virtuais e a CPU respeita permissões de execução, leitura e escrita. O APK compilou e instalou no Redmi 13C; os testes dessa integração ainda não foram executados. Não há carregador de jogos 3DS, firmware, sistema operacional de 3DS, GPU PICA200, DSP ou compatibilidade com jogos comerciais.
+- Os testes nativos cobrem os comportamentos implementados e seus limites. O carregador ELF32 ARM mapeia segmentos pelos endereços virtuais e a CPU respeita permissões de execução, leitura e escrita. O APK compilou e instalou no Redmi 13C, e as cinco suítes nativas passaram nele. Não há carregador de jogos 3DS, firmware, sistema operacional de 3DS, GPU PICA200, DSP ou compatibilidade com jogos comerciais.
 
 ## Compilar e executar testes nativos
 
@@ -46,7 +46,7 @@ O aplicativo mostra as proporções das telas e executa pelo JNI o diagnóstico 
 ## Validação pendente
 
 - [x] Executar as quatro suítes do incremento anterior no aparelho 23106RN0DA, Android 14, arm64-v8a. Elas antecedem a ligação da CPU ao `AddressSpace`.
-- [ ] Executar as quatro suítes novamente após integrar permissões ao carregador e à CPU.
+- [x] Executar no aparelho as cinco suítes atuais, incluindo `aurora_kernel_tests`, após integrar permissões ao carregador e à CPU.
 - [x] Gerar o APK de diagnóstico com `assembleDebug`; versões e evidências estão em [`docs/REVIEW.md`](docs/REVIEW.md).
 - [x] Instalar e abrir o APK no aparelho; conferir na tela o diagnóstico ELF com R0 = 12, PC = 0x1008 e pausa/retomada/encerramento aprovados. O usuário também informou executar o diagnóstico original.
 

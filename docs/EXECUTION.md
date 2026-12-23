@@ -82,3 +82,10 @@ Sol low apontou e foram corrigidos carry de LSR por registrador acima de 32, ove
 
 Validação pendente nesta etapa: ainda não rodei testes nem build. A CPU integrada no marco anterior continua sem repetição de testes após aquela mudança. Não há evidência de execução de Persona Q.
 
+## Correção do CI e testes das primitivas
+
+O CI do commit `4babbab` compilou em Debug e Release, mas `aurora_core_tests` falhou: o teste usava `MOV r0, r0` como exemplo de instrução não suportada, e o Operand2 ampliado passou a aceitá-la. As outras três suítes passaram. O exemplo agora é `LDR r0, [r0, r1]`, que continua fora do subconjunto.
+
+`aurora_core_tests` ganhou casos de resultado e carry para LSL/LSR/ASR/ROR/RRX, com quantidades 0, 32 e acima de 32, e a recusa de MUL e de operandos PC. A nova suíte `aurora_kernel_tests` cobre `Scheduler`, `KernelObjectTable` e `GuestMemoryManager`.
+
+Em 23/12/2026, as cinco suítes compilaram para arm64-v8a e passaram no Redmi 13C (23106RN0DA) com `scripts/check-native.ps1`, por ADB via Wi-Fi. Isso encerra a repetição pendente dos testes com a CPU e o carregador ligados ao `AddressSpace`. O APK não foi recompilado nem reinstalado nesta etapa.

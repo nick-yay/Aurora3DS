@@ -101,6 +101,83 @@ void test_immediate_data_processing_and_flags() {
     check(cpu.cpsr() == 0x90000000U, "conditional MOV instructions leave flags unchanged");
 }
 
+void test_operand2_shifts_and_carry() {
+    struct ShiftCase {
+        std::uint32_t instruction;
+        std::uint32_t rm;
+        std::uint32_t rs;
+        bool carry_in;
+        std::uint32_t result;
+        bool carry_out;
+        const char* message;
+    };
+    // Every instruction is MOVS r1, r0 with an immediate shift or a shift by r2.
+    const ShiftCase cases[] = {
+        {0xE1B01000U, 0x80000001U, 0, true, 0x80000001U, true, "LSL #0 keeps carry set"},
+        {0xE1B01000U, 0x80000001U, 0, false, 0x80000001U, false, "LSL #0 keeps carry clear"},
+        {0xE1B01080U, 0x80000001U, 0, false, 0x00000002U, true, "LSL #1"},
+        {0xE1B010A0U, 0x80000001U, 0, false, 0x40000000U, true, "LSR #1"},
+        {0xE1B01020U, 0x80000000U, 0, false, 0x00000000U, true, "LSR #0 encodes LSR #32"},
+        {0xE1B01240U, 0x80000008U, 0, false, 0xF8000000U, true, "ASR #4 extends the sign"},
+        {0xE1B01040U, 0x80000000U, 0, false, 0xFFFFFFFFU, true, "ASR #0 encodes ASR #32"},
+        {0xE1B01260U, 0x0000000FU, 0, false, 0xF0000000U, true, "ROR #4"},
+        {0xE1B01060U, 0x00000002U, 0, true, 0x80000001U, false, "RRX shifts carry in"},
+        {0xE1B01060U, 0x00000001U, 0, false, 0x00000000U, true, "RRX shifts bit 0 out"},
+        {0xE1B01210U, 0x00000001U, 0, true, 0x00000001U, true, "LSL by zero register"},
+        {0xE1B01210U, 0x00000001U, 0x100, true, 0x00000001U, true, "shift uses only Rs[7:0]"},
+        {0xE1B01210U, 0x00000001U, 32, false, 0x00000000U, true, "LSL by 32"},
+        {0xE1B01210U, 0xFFFFFFFFU, 33, true, 0x00000000U, false, "LSL by 33"},
+        {0xE1B01230U, 0x80000000U, 0, true, 0x80000000U, true, "LSR by zero register"},
+        {0xE1B01230U, 0x80000000U, 32, false, 0x00000000U, true, "LSR by 32"},
+        {0xE1B01230U, 0xFFFFFFFFU, 33, true, 0x00000000U, false, "LSR by 33"},
+        {0xE1B01250U, 0x80000000U, 40, false, 0xFFFFFFFFU, true, "ASR by more than 32"},
+        {0xE1B01270U, 0x00000001U, 0, true, 0x00000001U, true, "ROR by zero register"},
+        {0xE1B01270U, 0x80000001U, 32, false, 0x80000001U, true, "ROR by 32"},
+        {0xE1B01270U, 0x0000000FU, 36, false, 0xF0000000U, true, "ROR by more than 32"},
+    };
+
+    for (const ShiftCase& test : cases) {
+        aurora::Memory memory(8);
+        // CMP r3, #0 sets carry and CMP r3, #1 clears it, because r3 is zero.
+        check(memory.write32(0, test.carry_in ? 0xE3530000U : 0xE3530001U), test.message);
+        check(memory.write32(4, test.instruction), test.message);
+        aurora::Cpu cpu;
+        cpu.reset();
+        check(cpu.set_register(0, test.rm) && cpu.set_register(2, test.rs), test.message);
+        check(cpu.run(memory, 2).status == aurora::RunStatus::step_limit_reached,
+              test.message);
+        std::uint32_t value = 0;
+        check(cpu.get_register(1, value) && value == test.result, test.message);
+        const std::uint32_t flags = (test.result & 0x80000000U) |
+                                    (test.result == 0 ? 0x40000000U : 0U) |
+                                    (test.carry_out ? 0x20000000U : 0U);
+        check(cpu.cpsr() == flags, test.message);
+    }
+}
+
+void test_register_operand_arithmetic_and_rejected_forms() {
+    aurora::Memory memory(8);
+    check(memory.write32(0, 0xE0801102U), "write ADD r1, r0, r2, LSL #2");
+    check(memory.write32(4, 0xE1510000U), "write CMP r1, r0");
+    aurora::Cpu cpu;
+    cpu.reset();
+    check(cpu.set_register(0, 10) && cpu.set_register(2, 3), "set ADD operands");
+    check(cpu.run(memory, 2).status == aurora::RunStatus::step_limit_reached,
+          "register-form ADD and CMP execute");
+    std::uint32_t value = 0;
+    check(cpu.get_register(1, value) && value == 22, "ADD uses the shifted register");
+    check(cpu.cpsr() == 0x20000000U, "CMP uses the subtraction carry");
+
+    // MUL r1, r0, r2; MOV r1, pc; MOV r1, r0, LSL pc.
+    for (const std::uint32_t instruction : {0xE0010290U, 0xE1A0100FU, 0xE1A01F10U}) {
+        check(memory.write32(0, instruction), "write rejected register form");
+        cpu.reset();
+        check(cpu.step(memory).status == aurora::StepStatus::unsupported_instruction,
+              "multiply and PC operands are not decoded as shifts");
+        check(cpu.program_counter() == 0, "rejected register form leaves PC unchanged");
+    }
+}
+
 void test_all_condition_codes() {
     aurora::Memory memory(64);
     check(memory.write32(0, 0xE3500001U), "write CMP producing N=1, C=0");
@@ -237,14 +314,14 @@ void test_unsupported_instruction_and_memory_fault() {
     check(memory.write32(0, 0xE3E10007U), "write MVN with invalid fixed Rn field");
     check(malformed_cpu.step(memory).status == aurora::StepStatus::unsupported_instruction,
           "MVN rejects a nonzero fixed Rn field");
-    check(memory.write32(0, 0xE1A00000U), "write unsupported register-form MOV");
+    check(memory.write32(0, 0xE7900001U), "write unsupported register-offset LDR");
 
     aurora::Cpu cpu;
     cpu.reset();
     const aurora::StepResult unsupported = cpu.step(memory);
     check(unsupported.status == aurora::StepStatus::unsupported_instruction,
           "unsupported instruction is trapped");
-    check(unsupported.address == 0 && unsupported.instruction == 0xE1A00000U,
+    check(unsupported.address == 0 && unsupported.instruction == 0xE7900001U,
           "unsupported trap includes its address and word");
     check(cpu.program_counter() == 0, "unsupported trap leaves PC unchanged");
 
@@ -284,6 +361,8 @@ int main() {
     test_bounded_little_endian_memory();
     test_mov_add_and_rotated_immediate();
     test_immediate_data_processing_and_flags();
+    test_operand2_shifts_and_carry();
+    test_register_operand_arithmetic_and_rejected_forms();
     test_all_condition_codes();
     test_branch_link_and_conditional_skip();
     test_immediate_load_store_addressing();

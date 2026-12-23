@@ -27,6 +27,8 @@ if(AURORA_BUILD_TESTS)
     add_executable(aurora_address_space_tests tests/address_space_tests.cpp)
     target_link_libraries(aurora_address_space_tests PRIVATE aurora_core)
     add_test(NAME aurora_address_space_tests COMMAND aurora_address_space_tests)
+    add_executable(aurora_kernel_tests tests/kernel_tests.cpp)
+    target_link_libraries(aurora_kernel_tests PRIVATE aurora_core)
+    add_test(NAME aurora_kernel_tests COMMAND aurora_kernel_tests)
 endif()
-
 
