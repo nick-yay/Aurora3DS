@@ -73,3 +73,12 @@ O overload `Memory&` permanece para o diagnóstico JNI original. O APK atualizad
 Sol low identificou usos antigos de `Memory::size_bytes()` no teste do carregador; foram substituídos por `AddressSpace::mapped_bytes()`. O caso de endereço alto foi atualizado para confirmar mapeamento esparso. Falhas de alocação do mapa agora são traduzidas ao status ELF correto. A movimentação transfere regiões por swap e deixa a origem vazia.
 
 `scripts/check-native.ps1 -BuildOnly` compilou os quatro executáveis de teste. Não executei as suítes nesta etapa. `assembleDebug` compilou arm64-v8a e x86_64, e `adb install -r` foi concluído com sucesso no Redmi 13C.
+
+## Próxima etapa — CPU e primitivas do kernel
+
+Operand2 ARM foi ampliado para imediato rotacionado, shifts LSL/LSR/ASR/ROR e RRX com quantidades imediatas ou em registrador. Foram adicionados `Scheduler` determinístico por relógio virtual, handles de evento tipados com geração e `GuestMemoryManager` first-fit em uma arena fornecida pelo chamador. Os módulos já estão listados na biblioteca CMake; a arena ainda não corresponde a um mapa 3DS. Eles ainda não conectam SVC ou IPC à sessão Android. Sol low revisará a integração antes de fechar este marco.
+
+Sol low apontou e foram corrigidos carry de LSR por registrador acima de 32, overflow na validação da arena, busca de espaço que ignorava mapeamentos existentes e contagem inconsistente após mover a tabela de handles. A busca agora consulta regiões mapeadas; a tabela de objetos não é copiável nem movível e seus slots esgotados são aposentados.
+
+Validação pendente nesta etapa: ainda não rodei testes nem build. A CPU integrada no marco anterior continua sem repetição de testes após aquela mudança. Não há evidência de execução de Persona Q.
+

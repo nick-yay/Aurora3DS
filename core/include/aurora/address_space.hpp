@@ -100,6 +100,9 @@ public:
 
     AddressSpaceStatus map(std::uint32_t base, std::uint64_t size,
                            Permission permissions);
+    bool find_overlapping_region(std::uint32_t base, std::uint64_t size,
+                                 std::uint32_t& region_base,
+                                 std::uint64_t& region_size) const noexcept;
     AddressSpaceStatus unmap(std::uint32_t base, std::uint64_t size) noexcept;
     AddressSpaceStatus protect(std::uint32_t base, std::uint64_t size,
                                Permission permissions) noexcept;
@@ -146,3 +149,4 @@ private:
 };
 
 }  // namespace aurora
+

@@ -95,3 +95,10 @@ Não usar overclock ou alteração de proteções do aparelho. Se o alvo não su
 Quatro Luna max em rodadas: CPU; sistema/carregador/sessão; validação; Android. Sol low revisa após integração. Limite de três subagentes ativos além do coordenador. Trabalho confinado ao projeto; repositório pai contém outros projetos e não será incluído em commits amplos.
 
 Estado e evidências em docs/EXECUTION.md. Sem aparelho conectado e sem conteúdo do jogo: validação em aparelho e compatibilidade permanecem bloqueadas, mas implementação e fixtures continuam. Não instalar ou executar binário que o Controle de Aplicativos bloqueou; usar toolchain autorizado disponível ou reportar teste pendente.
+
+### Incremento atual — CPU e fundações do kernel
+
+Depois de ligar a CPU ao AddressSpace, o próximo incremento amplia o Operand2 ARM para shifts imediatos e por registrador e cria duas primitivas independentes de kernel: escalonamento determinístico por relógio virtual e objetos tipados de evento/handle. `GuestMemoryManager` fornece alocação first-fit por páginas dentro de uma arena explicitamente escolhida pelo host. A arena não afirma ser o mapa real do 3DS; `svcControlMemory` só poderá usar um perfil quando houver evidência suficiente.
+
+Essas primitivas ainda não constituem execução de jogos: faltam estado completo da CPU, exceções/SVC, despacho IPC, serviços, GPU, áudio e sistema de arquivos. A integração só será considerada pronta depois de revisão estática e build; a validação de Persona Q exige conteúdo e percurso identificados, ausentes nesta etapa.
+

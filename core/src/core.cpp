@@ -82,6 +82,124 @@ void set_sub_flags(std::uint32_t& cpsr, std::uint32_t left,
            (carry ? kCarryFlag : 0U) | (overflow ? kOverflowFlag : 0U);
 }
 
+struct ShifterOperand {
+    std::uint32_t value = 0;
+    bool carry = false;
+    bool carry_valid = false;
+};
+
+bool decode_operand2(std::uint32_t instruction,
+                     const std::array<std::uint32_t, 15>& registers,
+                     std::uint32_t cpsr,
+                     ShifterOperand& operand) noexcept {
+    if ((instruction & 0x02000000U) != 0) {
+        const unsigned rotation = ((instruction >> 8U) & 0xFU) * 2U;
+        operand.value = rotate_right(instruction & 0xFFU, rotation);
+        operand.carry_valid = rotation != 0;
+        operand.carry = rotation == 0
+                            ? (cpsr & kCarryFlag) != 0
+                            : (operand.value & kNegativeFlag) != 0;
+        return true;
+    }
+
+    const unsigned rm = instruction & 0xFU;
+    if (rm >= registers.size()) {
+        return false;
+    }
+    const std::uint32_t value = registers[rm];
+    const unsigned type = (instruction >> 5U) & 0x3U;
+    const bool by_register = (instruction & 0x10U) != 0;
+    if (by_register && (instruction & 0x80U) != 0) {
+        return false;
+    }
+
+    unsigned amount = (instruction >> 7U) & 0x1FU;
+    if (by_register) {
+        const unsigned rs = (instruction >> 8U) & 0xFU;
+        if (rs >= registers.size()) {
+            return false;
+        }
+        amount = registers[rs] & 0xFFU;
+    }
+
+    const bool old_carry = (cpsr & kCarryFlag) != 0;
+    operand.value = value;
+    operand.carry = old_carry;
+    operand.carry_valid = amount != 0;
+
+    switch (type) {
+    case 0: // LSL
+        if (amount == 0) {
+            return true;
+        }
+        if (amount < 32U) {
+            operand.value = value << amount;
+            operand.carry = ((value >> (32U - amount)) & 1U) != 0;
+        } else if (amount == 32U) {
+            operand.value = 0;
+            operand.carry = (value & 1U) != 0;
+        } else {
+            operand.value = 0;
+            operand.carry = false;
+        }
+        return true;
+    case 1: // LSR
+        if (amount == 0 && !by_register) {
+            amount = 32U;
+            operand.carry_valid = true;
+        } else if (amount == 0) {
+            return true;
+        }
+        if (amount < 32U) {
+            operand.value = value >> amount;
+            operand.carry = ((value >> (amount - 1U)) & 1U) != 0;
+        } else {
+            operand.value = 0;
+            operand.carry = amount == 32U && (value & kNegativeFlag) != 0;
+        }
+        return true;
+    case 2: // ASR
+        if (amount == 0 && !by_register) {
+            amount = 32U;
+            operand.carry_valid = true;
+        } else if (amount == 0) {
+            return true;
+        }
+        if (amount < 32U) {
+            operand.value = value >> amount;
+            if ((value & kNegativeFlag) != 0) {
+                operand.value |= 0xFFFFFFFFU << (32U - amount);
+            }
+            operand.carry = ((value >> (amount - 1U)) & 1U) != 0;
+        } else {
+            operand.value = (value & kNegativeFlag) != 0 ? 0xFFFFFFFFU : 0U;
+            operand.carry = (value & kNegativeFlag) != 0;
+        }
+        return true;
+    case 3: // ROR / RRX
+        if (amount == 0 && !by_register) {
+            operand.value = (value >> 1U) |
+                            (old_carry ? kNegativeFlag : 0U);
+            operand.carry = (value & 1U) != 0;
+            operand.carry_valid = true;
+        } else if (amount == 0) {
+            return true;
+        } else {
+            const unsigned rotation = amount & 0x1FU;
+            if (rotation == 0) {
+                operand.value = value;
+                operand.carry = (value & kNegativeFlag) != 0;
+            } else {
+                operand.value = rotate_right(value, rotation);
+                operand.carry = (operand.value & kNegativeFlag) != 0;
+            }
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
 }  // namespace
 
 Memory::Memory(std::size_t size) : bytes_(size, 0) {}
@@ -264,10 +382,11 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
         return {StepStatus::executed, address, instruction};
     }
 
-    // Supported immediate data-processing operations. The compare form always
-    // updates flags and has no destination write; test and register forms are
-    // intentionally unsupported.
-    if ((instruction & 0x0E000000U) != 0x02000000U) {
+    // Supported ARM data-processing operations. Operand2 accepts rotated
+    // immediates and immediate/register-controlled shifts. PC operands and
+    // encodings outside this subset are rejected before architectural state
+    // is changed.
+    if ((instruction & 0x0C000000U) != 0) {
         return {StepStatus::unsupported_instruction, address, instruction};
     }
 
@@ -290,41 +409,42 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
         return {StepStatus::unsupported_instruction, address, instruction};
     }
 
-    const unsigned rotation = ((instruction >> 8U) & 0xFU) * 2U;
-    const std::uint32_t immediate = rotate_right(instruction & 0xFFU, rotation);
-    const bool shifter_carry =
-        rotation == 0 ? (cpsr_ & kCarryFlag) != 0
-                      : (immediate & kNegativeFlag) != 0;
+    ShifterOperand operand;
+    if (!decode_operand2(instruction, registers_, cpsr_, operand)) {
+        return {StepStatus::unsupported_instruction, address, instruction};
+    }
     const std::uint32_t left = move ? 0U : registers_[source_index];
     std::uint32_t result = 0;
 
     switch (opcode) {
-    case 0x0U: result = left & immediate; break;       // AND
-    case 0x1U: result = left ^ immediate; break;       // EOR
-    case 0x2U: result = left - immediate; break;       // SUB
-    case 0x4U: result = left + immediate; break;       // ADD
-    case 0xAU: result = left - immediate; break;       // CMP
-    case 0xCU: result = left | immediate; break;       // ORR
-    case 0xDU: result = immediate; break;              // MOV
-    case 0xEU: result = left & ~immediate; break;      // BIC
-    case 0xFU: result = ~immediate; break;             // MVN
+    case 0x0U: result = left & operand.value; break;   // AND
+    case 0x1U: result = left ^ operand.value; break;   // EOR
+    case 0x2U: result = left - operand.value; break;   // SUB
+    case 0x4U: result = left + operand.value; break;   // ADD
+    case 0xAU: result = left - operand.value; break;   // CMP
+    case 0xCU: result = left | operand.value; break;   // ORR
+    case 0xDU: result = operand.value; break;          // MOV
+    case 0xEU: result = left & ~operand.value; break;  // BIC
+    case 0xFU: result = ~operand.value; break;         // MVN
     default: return {StepStatus::unsupported_instruction, address, instruction};
     }
 
     // All decoding and validation is complete before either flags or a
     // destination register are modified.
     if (compare) {
-        set_sub_flags(cpsr_, left, immediate, result);
+        set_sub_flags(cpsr_, left, operand.value, result);
     } else {
         if (set_flags) {
             if (opcode == 0x2U) {
-                set_sub_flags(cpsr_, left, immediate, result);
+                set_sub_flags(cpsr_, left, operand.value, result);
             } else if (opcode == 0x4U) {
-                set_add_flags(cpsr_, left, immediate, result);
+                set_add_flags(cpsr_, left, operand.value, result);
             } else {
                 set_nz(cpsr_, result);
-                cpsr_ = (cpsr_ & ~kCarryFlag) |
-                        (shifter_carry ? kCarryFlag : 0U);
+                if (operand.carry_valid) {
+                    cpsr_ = (cpsr_ & ~kCarryFlag) |
+                            (operand.carry ? kCarryFlag : 0U);
+                }
             }
         }
         registers_[destination] = result;
@@ -361,4 +481,5 @@ RunResult Cpu::run_impl(BackingMemory& memory, std::size_t max_steps) noexcept {
 }
 
 }  // namespace aurora
+
 

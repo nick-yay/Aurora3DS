@@ -100,6 +100,33 @@ AddressSpaceStatus AddressSpace::map(std::uint32_t base, std::uint64_t size,
     return make_success();
 }
 
+bool AddressSpace::find_overlapping_region(
+    std::uint32_t base, std::uint64_t size, std::uint32_t& region_base,
+    std::uint64_t& region_size) const noexcept {
+    if (size == 0 || size > address_limit - static_cast<std::uint64_t>(base)) {
+        return false;
+    }
+
+    const std::uint64_t end = static_cast<std::uint64_t>(base) + size;
+    const auto next = regions_.lower_bound(base);
+    if (next != regions_.end() && static_cast<std::uint64_t>(next->first) < end) {
+        region_base = next->first;
+        region_size = next->second.size;
+        return true;
+    }
+    if (next != regions_.begin()) {
+        const auto previous = std::prev(next);
+        const std::uint64_t previous_end =
+            static_cast<std::uint64_t>(previous->first) + previous->second.size;
+        if (previous_end > base) {
+            region_base = previous->first;
+            region_size = previous->second.size;
+            return true;
+        }
+    }
+    return false;
+}
+
 AddressSpaceStatus AddressSpace::unmap(std::uint32_t base, std::uint64_t size) noexcept {
     const AddressSpaceStatus shape =
         validate_region_request(base, size, AddressSpaceAccessKind::unmap);
@@ -287,3 +314,4 @@ std::uint64_t AddressSpace::mapped_bytes() const noexcept {
 }
 
 }  // namespace aurora
+
