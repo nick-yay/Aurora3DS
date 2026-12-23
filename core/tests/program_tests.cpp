@@ -1,8 +1,12 @@
 #include <aurora/program.hpp>
 
+#include "threads_demo_elf.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -396,6 +400,69 @@ void test_session_stack_and_exit() {
           "rejected loads preserve the previous program");
 }
 
+struct DemoRun {
+    aurora::RunResult last{};
+    std::size_t steps = 0;
+};
+
+DemoRun run_to_stop(aurora::Session& session, std::size_t budget) {
+    DemoRun run;
+    while (session.state() == aurora::SessionState::running && run.steps < 100000) {
+        const auto result = session.run_for(budget);
+        check(result.has_value(), "running session returns a result");
+        run.last = *result;
+        run.steps += result->steps_executed;
+    }
+    return run;
+}
+
+void test_c_program_with_threads() {
+    const std::vector<std::uint8_t> elf(std::begin(aurora::fixtures::threads_demo_elf),
+                                        std::end(aurora::fixtures::threads_demo_elf));
+    const std::string expected =
+        "aurora: main start\n"
+        "aurora: worker waiting\n"
+        "aurora: main created worker\n"
+        "aurora: worker 5! = 120\n"
+        "aurora: main resumed\n"
+        "aurora: threads ok\n";
+
+    aurora::Session session;
+    check(static_cast<bool>(session.load(elf)) && session.start(), "load C program");
+    const DemoRun whole = run_to_stop(session, 1000);
+    if (session.debug_output() != expected) {
+        std::cerr << "status " << static_cast<int>(whole.last.status) << " at 0x" << std::hex
+                  << whole.last.address << " (0x" << whole.last.instruction << ") after "
+                  << std::dec << whole.steps << " steps\n" << session.debug_output();
+    }
+    check(session.debug_output() == expected, "C program messages and thread order");
+    check(session.state() == aurora::SessionState::exited &&
+              whole.last.status == aurora::RunStatus::process_exited,
+          "C program exits cleanly");
+
+    check(session.start() && session.debug_output().empty(), "restart clears messages");
+    const DemoRun split = run_to_stop(session, 1);
+    check(session.debug_output() == expected && split.steps == whole.steps &&
+              split.last.address == whole.last.address,
+          "one-instruction budgets give the same result");
+
+    // Interrupt at points where both guest threads are alive.
+    for (const bool reload : {false, true}) {
+        check(session.start(), "start before interruption");
+        while (session.debug_output().find("main created worker") == std::string::npos) {
+            check(session.run_for(1).has_value() &&
+                      session.state() == aurora::SessionState::running,
+                  "reach two live threads");
+        }
+        check(reload ? static_cast<bool>(session.load(elf)) : session.stop(),
+              "interrupt live threads");
+        check(session.start(), "start after interruption");
+        const DemoRun again = run_to_stop(session, 1000);
+        check(session.debug_output() == expected && again.steps == whole.steps,
+              "no thread survives a stop or reload");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -405,6 +472,7 @@ int main() {
     test_session_commands_and_failed_load_preservation();
     test_stop_restart_preserves_guest_memory();
     test_session_stack_and_exit();
+    test_c_program_with_threads();
     std::cout << "All aurora program tests passed.\n";
     return EXIT_SUCCESS;
 }
