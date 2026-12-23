@@ -1,0 +1,42 @@
+# Registro de execução
+
+Plano: docs/PERSONA_Q_IMPLEMENTATION.md
+
+## 2026-12-23 — execução inicial
+
+- Plano detalhado registrado nos três níveis: implementação, compatibilidade real e desempenho.
+- CPU: primeira expansão implementada e testada no aparelho.
+- ELF/sessão: implementados e testados no aparelho.
+- Validação: runner NDK/ADB e CI adicionados; três suítes executadas no Android com sucesso.
+- Android: teste ELF integrado; APK compilado para arm64-v8a e x86_64.
+- Revisão Sol low: realizada e achados corrigidos/testados.
+
+Decisão: iniciar com memória linear limitada para fixtures ELF estáticas; mapa esparso e permissões ficam no lote B. Isso não representa o mapa final do 3DS.
+Decisão: não criar worktree nem commits no repositório pai, pois Aurora3DS é diretório não rastreado em árvore com projetos alheios; alterações confinadas ao diretório Aurora3DS.
+
+Pendente externo: conteúdo adequado para teste de Persona Q e autorização de instalação do APK no telefone. O telefone já está conectado e executou os testes nativos. Nenhum desses itens será marcado como aprovado por build do APK.
+
+## Validação real no Android
+
+- Pareamento Wi-Fi autorizado pelo usuário concluído; nenhum código de pareamento é salvo no repositório.
+- Aparelho identificado via ADB: modelo 23106RN0DA, produto gale_global, Android 14, ABI arm64-v8a.
+- `powershell.exe -NoProfile -File scripts/check-native.ps1` compilou e executou aurora_core_tests, aurora_program_tests e aurora_platform_tests. As três suítes passaram.
+- Primeira execução: teste CPU falhou ao verificar flags de uma instrução depois de executar outra que as sobrescreve. Corrigido o teste para executar/verificar cada trecho em sequência; repetição completa aprovada.
+- Revisão inicial corrigiu seleção P/W em transferência ARM pós-indexada e trocou verificação quadrática de overlaps ELF por ordenação e passagem linear.
+- Testes cobrem o subconjunto implementado e as fixtures ELF; não demonstram compatibilidade com Persona Q.
+- GitHub: repositório vazio autorizado pelo usuário, histórico Git local isolado criado; plano inicial já salvo no remoto. Publicação integrada após revisão.
+
+## Revisão e testes da primeira implementação
+
+- Quatro Luna max concluíram: CPU; ELF/sessão; runner/CI; integração Android. Sol low fez revisão estática de núcleo, carregador, sessão, runner e interface JNI.
+- Revisão corrigida com testes que falharam antes da correção: MOV/MVN rejeitam campo Rn fixo não zero; tabela de program headers ELF não pode começar dentro do cabeçalho ELF. Contagem estendida PN_XNUM é explicitamente recusada.
+- Stop/start da sessão documentado: reinicia CPU e resultado, preserva memória gravada. Reload restaura imagem/BSS. Teste próprio com STR na BSS verifica o contrato.
+- Suíte final repetida no telefone: CPU, programa/sessão e plataforma aprovadas.
+- Observação menor da revisão: teste agregado de condições poderia verificar cada predicado isoladamente; casos específicos já cobrem parte do comportamento. Melhoria será registrada antes da publicação ou mantida explicitamente pendente.
+
+## Build Android atualizado
+
+- assembleDebug aprovado, 40 tarefas, arm64-v8a e x86_64.
+- Build inicial encontrou função hex privada fora de escopo na nova função ELF; helper movido para namespace compartilhado, recompilação aprovada.
+- Instalação tentada por ADB, recusada pelo telefone com INSTALL_FAILED_USER_RESTRICTED. Interface ainda não validada; aguardando liberação no aparelho.
+

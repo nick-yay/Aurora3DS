@@ -95,4 +95,3 @@ Não usar overclock ou alteração de proteções do aparelho. Se o alvo não su
 Quatro Luna max em rodadas: CPU; sistema/carregador/sessão; validação; Android. Sol low revisa após integração. Limite de três subagentes ativos além do coordenador. Trabalho confinado ao projeto; repositório pai contém outros projetos e não será incluído em commits amplos.
 
 Estado e evidências em docs/EXECUTION.md. Sem aparelho conectado e sem conteúdo do jogo: validação em aparelho e compatibilidade permanecem bloqueadas, mas implementação e fixtures continuam. Não instalar ou executar binário que o Controle de Aplicativos bloqueou; usar toolchain autorizado disponível ou reportar teste pendente.
-

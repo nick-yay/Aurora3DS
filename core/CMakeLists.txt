@@ -1,0 +1,24 @@
+cmake_minimum_required(VERSION 3.16)
+project(aurora_core LANGUAGES CXX)
+
+add_library(aurora_core STATIC
+    src/core.cpp
+    src/program.cpp
+)
+target_include_directories(aurora_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_features(aurora_core PUBLIC cxx_std_17)
+set_target_properties(aurora_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+option(AURORA_BUILD_TESTS "Build aurora_core tests" OFF)
+if(AURORA_BUILD_TESTS)
+    enable_testing()
+    add_executable(aurora_core_tests tests/core_tests.cpp)
+    target_link_libraries(aurora_core_tests PRIVATE aurora_core)
+    add_test(NAME aurora_core_tests COMMAND aurora_core_tests)
+    add_executable(aurora_program_tests tests/program_tests.cpp)
+    target_link_libraries(aurora_program_tests PRIVATE aurora_core)
+    add_test(NAME aurora_program_tests COMMAND aurora_program_tests)
+endif()
+

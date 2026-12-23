@@ -1,0 +1,11 @@
+/build/
+/cmake-build-*/
+**/build/
+**/.cxx/
+**/.gradle/
+local.properties
+**/.idea/
+*.iml
+*.apk
+*.aab
+.DS_Store

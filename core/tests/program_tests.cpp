@@ -1,0 +1,355 @@
+#include <aurora/program.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using Bytes = std::vector<std::uint8_t>;
+
+constexpr std::size_t kElfHeaderSize = 52;
+constexpr std::size_t kProgramHeaderSize = 32;
+constexpr std::size_t kProgramHeaderOffset = kElfHeaderSize;
+
+struct SegmentFixture {
+    std::uint32_t type = 1;
+    std::uint32_t file_offset = 0x100;
+    std::uint32_t virtual_address = 0x1000;
+    std::uint32_t memory_size = 12;
+    std::uint32_t flags = 5;
+    std::uint32_t alignment = 4;
+    Bytes data{0x07, 0x00, 0xA0, 0xE3, 0x00, 0x00, 0x00, 0xEF};
+};
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+void put16(Bytes& bytes, std::size_t offset, std::uint16_t value) {
+    bytes[offset] = static_cast<std::uint8_t>(value);
+    bytes[offset + 1] = static_cast<std::uint8_t>(value >> 8U);
+}
+
+void put32(Bytes& bytes, std::size_t offset, std::uint32_t value) {
+    bytes[offset] = static_cast<std::uint8_t>(value);
+    bytes[offset + 1] = static_cast<std::uint8_t>(value >> 8U);
+    bytes[offset + 2] = static_cast<std::uint8_t>(value >> 16U);
+    bytes[offset + 3] = static_cast<std::uint8_t>(value >> 24U);
+}
+
+Bytes make_elf(const std::vector<SegmentFixture>& segments,
+               std::uint32_t entry = 0x1000) {
+    std::size_t total_size = kProgramHeaderOffset +
+                             segments.size() * kProgramHeaderSize;
+    for (const SegmentFixture& segment : segments) {
+        total_size = std::max(total_size,
+                              static_cast<std::size_t>(segment.file_offset) +
+                                  segment.data.size());
+    }
+    Bytes bytes(total_size, 0);
+    bytes[0] = 0x7F;
+    bytes[1] = 'E';
+    bytes[2] = 'L';
+    bytes[3] = 'F';
+    bytes[4] = 1;  // ELFCLASS32
+    bytes[5] = 1;  // ELFDATA2LSB
+    bytes[6] = 1;  // EV_CURRENT
+    put16(bytes, 16, 2);   // ET_EXEC
+    put16(bytes, 18, 40);  // EM_ARM
+    put32(bytes, 20, 1);   // e_version
+    put32(bytes, 24, entry);
+    put32(bytes, 28, static_cast<std::uint32_t>(kProgramHeaderOffset));
+    put16(bytes, 40, static_cast<std::uint16_t>(kElfHeaderSize));
+    put16(bytes, 42, static_cast<std::uint16_t>(kProgramHeaderSize));
+    put16(bytes, 44, static_cast<std::uint16_t>(segments.size()));
+
+    for (std::size_t index = 0; index < segments.size(); ++index) {
+        const SegmentFixture& segment = segments[index];
+        const std::size_t offset =
+            kProgramHeaderOffset + index * kProgramHeaderSize;
+        put32(bytes, offset, segment.type);
+        put32(bytes, offset + 4, segment.file_offset);
+        put32(bytes, offset + 8, segment.virtual_address);
+        put32(bytes, offset + 12, segment.virtual_address);
+        put32(bytes, offset + 16,
+              static_cast<std::uint32_t>(segment.data.size()));
+        put32(bytes, offset + 20, segment.memory_size);
+        put32(bytes, offset + 24, segment.flags);
+        put32(bytes, offset + 28, segment.alignment);
+        for (std::size_t byte = 0; byte < segment.data.size(); ++byte) {
+            bytes[static_cast<std::size_t>(segment.file_offset) + byte] =
+                segment.data[byte];
+        }
+    }
+    return bytes;
+}
+
+void test_loads_arm_elf_and_zero_fills_bss() {
+    const Bytes elf = make_elf({SegmentFixture{}});
+    aurora::ProgramImage image;
+    const aurora::ProgramLoadResult result = aurora::load_elf32_arm(elf, image);
+    check(static_cast<bool>(result), "valid ELF32 ARM image loads");
+    check(result.status == aurora::ProgramLoadStatus::success,
+          "success status is returned");
+    check(result.entry_point == 0x1000 && image.entry_point == 0x1000,
+          "entry point is retained");
+    check(result.memory_size == 0x100C && image.memory.size_bytes() == 0x100C,
+          "linear memory covers the loaded segment");
+
+    std::uint32_t instruction = 0;
+    check(image.memory.read32(0x1000, instruction) && instruction == 0xE3A00007U,
+          "PT_LOAD data is copied as little-endian ARM instructions");
+    std::uint32_t bss = 1;
+    check(image.memory.read32(0x1008, bss) && bss == 0,
+          "PT_LOAD memory beyond file size is zero-filled");
+}
+
+void test_rejects_invalid_elf_shapes() {
+    const Bytes valid = make_elf({SegmentFixture{}});
+    aurora::ProgramImage image;
+
+    Bytes short_file{0x7F, 'E', 'L'};
+    check(aurora::load_elf32_arm(short_file, image).status ==
+              aurora::ProgramLoadStatus::truncated_input,
+          "short header is rejected");
+
+    Bytes bad_magic = valid;
+    bad_magic[0] = 0;
+    check(aurora::load_elf32_arm(bad_magic, image).status ==
+              aurora::ProgramLoadStatus::bad_magic,
+          "bad ELF magic is rejected");
+
+    Bytes wrong_class = valid;
+    wrong_class[4] = 2;
+    check(aurora::load_elf32_arm(wrong_class, image).status ==
+              aurora::ProgramLoadStatus::unsupported_elf_class,
+          "ELF64 class is rejected");
+
+    Bytes wrong_endian = valid;
+    wrong_endian[5] = 2;
+    check(aurora::load_elf32_arm(wrong_endian, image).status ==
+              aurora::ProgramLoadStatus::unsupported_endianness,
+          "big-endian ELF is rejected");
+
+    Bytes wrong_type = valid;
+    put16(wrong_type, 16, 3);
+    check(aurora::load_elf32_arm(wrong_type, image).status ==
+              aurora::ProgramLoadStatus::unsupported_file_type,
+          "ET_DYN is rejected");
+
+    Bytes wrong_machine = valid;
+    put16(wrong_machine, 18, 3);
+    check(aurora::load_elf32_arm(wrong_machine, image).status ==
+              aurora::ProgramLoadStatus::unsupported_machine,
+          "non-ARM machine is rejected");
+
+    Bytes bad_ph_table = valid;
+    Bytes header_overlap = valid;
+    // The first table entry overlaps the ELF header, and a second valid
+    // PT_LOAD follows it. Bounds-only validation previously accepted this.
+    put32(header_overlap, 28, 20);
+    put16(header_overlap, 44, 2);
+    check(aurora::load_elf32_arm(header_overlap, image).status ==
+              aurora::ProgramLoadStatus::invalid_program_header_table,
+          "program-header table must not overlap the ELF header");
+    Bytes extended_count = valid;
+    put16(extended_count, 44, 0xFFFF);
+    check(aurora::load_elf32_arm(extended_count, image).status ==
+              aurora::ProgramLoadStatus::invalid_program_header_table,
+          "unsupported extended program-header numbering is rejected");
+    put32(bad_ph_table, 28, 0xFFFFFFF0U);
+    check(aurora::load_elf32_arm(bad_ph_table, image).status ==
+              aurora::ProgramLoadStatus::invalid_program_header_table,
+          "out-of-range program-header table is rejected");
+
+    Bytes too_much_file_data = valid;
+    put32(too_much_file_data, kProgramHeaderOffset + 16, 16);
+    put32(too_much_file_data, kProgramHeaderOffset + 20, 16);
+    check(aurora::load_elf32_arm(too_much_file_data, image).status ==
+              aurora::ProgramLoadStatus::invalid_load_segment,
+          "PT_LOAD file range beyond the input is rejected");
+
+    Bytes filesz_larger_than_memsz = valid;
+    put32(filesz_larger_than_memsz, kProgramHeaderOffset + 20, 7);
+    check(aurora::load_elf32_arm(filesz_larger_than_memsz, image).status ==
+              aurora::ProgramLoadStatus::invalid_load_segment,
+          "PT_LOAD file size above memory size is rejected");
+
+    Bytes invalid_alignment = valid;
+    put32(invalid_alignment, kProgramHeaderOffset + 8, 0x1001);
+    check(aurora::load_elf32_arm(invalid_alignment, image).status ==
+              aurora::ProgramLoadStatus::invalid_load_segment,
+          "incongruent PT_LOAD alignment is rejected");
+
+    Bytes high_address = valid;
+    put32(high_address, kProgramHeaderOffset + 8,
+          static_cast<std::uint32_t>(aurora::kMaxProgramMemoryBytes));
+    check(aurora::load_elf32_arm(high_address, image).status ==
+              aurora::ProgramLoadStatus::memory_limit_exceeded,
+          "virtual address beyond linear-memory cap is rejected");
+
+    SegmentFixture non_executable;
+    non_executable.flags = 4;
+    check(aurora::load_elf32_arm(make_elf({non_executable}), image).status ==
+              aurora::ProgramLoadStatus::entry_not_executable,
+          "entry in a non-executable segment is rejected");
+
+    check(aurora::load_elf32_arm(make_elf({SegmentFixture{}}, 0x1001), image).status ==
+              aurora::ProgramLoadStatus::entry_not_executable,
+          "misaligned entry is rejected");
+
+    SegmentFixture dynamic;
+    dynamic.type = 3;  // PT_INTERP
+    dynamic.data.clear();
+    check(aurora::load_elf32_arm(make_elf({dynamic}), image).status ==
+              aurora::ProgramLoadStatus::unsupported_dynamic_linking,
+          "ELF interpreter segment is rejected");
+
+    check(aurora::load_elf32_arm(make_elf({}), image).status ==
+              aurora::ProgramLoadStatus::no_load_segments,
+          "ELF without PT_LOAD segments is rejected");
+}
+
+void test_overlap_detection_and_transactional_output() {
+    SegmentFixture first;
+    first.memory_size = 8;
+    first.data = {0x07, 0x00, 0xA0, 0xE3};
+    SegmentFixture second;
+    second.file_offset = 0x108;
+    second.virtual_address = 0x1004;
+    second.memory_size = 4;
+    second.data = {0x00, 0x00, 0x00, 0xEF};
+    aurora::ProgramImage overlap_image;
+    check(aurora::load_elf32_arm(make_elf({first, second}), overlap_image).status ==
+              aurora::ProgramLoadStatus::overlapping_segments,
+          "overlapping PT_LOAD virtual ranges are rejected");
+
+    aurora::ProgramImage image;
+    const Bytes valid = make_elf({SegmentFixture{}});
+    check(static_cast<bool>(aurora::load_elf32_arm(valid, image)),
+          "initial image loads before transactional failure check");
+    const std::size_t old_memory_size = image.memory.size_bytes();
+    const std::uint32_t old_entry = image.entry_point;
+    Bytes invalid = valid;
+    invalid[0] = 0;
+    const aurora::ProgramLoadResult failed = aurora::load_elf32_arm(invalid, image);
+    check(!static_cast<bool>(failed), "bad replacement image fails");
+    check(image.entry_point == old_entry && image.memory.size_bytes() == old_memory_size,
+          "failed loader call leaves prior output image intact");
+}
+
+void test_session_commands_and_failed_load_preservation() {
+    aurora::Session session;
+    check(session.state() == aurora::SessionState::empty,
+          "new session starts empty");
+    check(!session.run_for(1), "empty session does not run");
+    std::uint32_t register_value = 99;
+    check(!session.get_register(0, register_value) && register_value == 99,
+          "empty session has no readable CPU register");
+
+    const Bytes elf = make_elf({SegmentFixture{}});
+    const aurora::ProgramLoadResult loaded = session.load(elf);
+    check(static_cast<bool>(loaded), "session loads valid ELF");
+    check(session.state() == aurora::SessionState::ready,
+          "successful load enters ready state");
+    check(session.program_counter() == 0x1000, "load initializes PC to entry");
+    check(session.memory() != nullptr && session.memory()->size_bytes() == 0x100C,
+          "loaded session exposes bounded memory view");
+
+    check(session.start(), "ready session starts");
+    check(!session.start(), "running session does not start twice");
+    const auto first_slice = session.run_for(1);
+    check(first_slice && first_slice->status == aurora::RunStatus::step_limit_reached &&
+              first_slice->steps_executed == 1,
+          "run_for returns a bounded CPU result");
+    check(session.program_counter() == 0x1004,
+          "run_for advances the session CPU");
+    check(session.get_register(0, register_value) && register_value == 7,
+          "session exposes CPU register results");
+
+    check(session.pause(), "running session pauses");
+    check(session.state() == aurora::SessionState::paused,
+          "pause enters paused state");
+    const auto old_result = session.last_result();
+    const std::uint32_t old_pc = session.program_counter();
+    Bytes invalid = elf;
+    invalid[0] = 0;
+    const aurora::ProgramLoadResult failed_load = session.load(invalid);
+    check(!static_cast<bool>(failed_load), "invalid replacement load fails");
+    check(session.state() == aurora::SessionState::paused &&
+              session.program_counter() == old_pc,
+          "failed replacement preserves session state and CPU");
+    check(session.last_result() && old_result &&
+              session.last_result()->steps_executed == old_result->steps_executed,
+          "failed replacement preserves last CPU result");
+    check(!session.run_for(1), "paused session does not run");
+    check(session.resume(), "paused session resumes");
+
+    const auto fault = session.run_for(2);
+    check(fault && fault->status == aurora::RunStatus::unsupported_instruction,
+          "session reports unsupported instruction from program");
+    check(session.state() == aurora::SessionState::faulted,
+          "interpreter fault enters faulted state");
+    check(session.last_result() &&
+              session.last_result()->address == 0x1004,
+          "last result records the fault address");
+
+    check(session.start(), "faulted session can restart");
+    check(session.state() == aurora::SessionState::running &&
+              session.program_counter() == 0x1000,
+          "restart resets CPU to entry");
+    check(session.get_register(0, register_value) && register_value == 0,
+          "restart clears CPU registers");
+    check(session.stop(), "loaded session stops");
+    check(session.state() == aurora::SessionState::stopped &&
+              session.program_counter() == 0x1000,
+          "stop resets CPU to entry and enters stopped state");
+    check(!session.last_result(), "stop clears previous run result");
+    check(session.start(), "stopped session starts again");
+}
+
+void test_stop_restart_preserves_guest_memory() {
+    SegmentFixture segment;
+    segment.memory_size = 20;
+    segment.data = {
+        0x07, 0x00, 0xA0, 0xE3,  // MOV r0, #7
+        0x01, 0x1A, 0xA0, 0xE3,  // MOV r1, #0x1000
+        0x10, 0x00, 0x81, 0xE5,  // STR r0, [r1, #16]
+        0xFE, 0xFF, 0xFF, 0xEA   // B .
+    };
+    aurora::Session session;
+    check(static_cast<bool>(session.load(make_elf({segment}))), "load writable fixture");
+    check(session.start(), "start writable fixture");
+    const auto run = session.run_for(3);
+    check(run && run->status == aurora::RunStatus::step_limit_reached,
+          "fixture writes to BSS before stop");
+    std::uint32_t value = 0;
+    check(session.memory()->read32(0x1010, value) && value == 7,
+          "BSS contains program store");
+    check(session.stop() && session.start(), "stop and restart loaded program");
+    check(session.memory()->read32(0x1010, value) && value == 7,
+          "stop and restart preserve written memory");
+    check(session.get_register(0, value) && value == 0,
+          "restart resets registers despite retained memory");
+    check(static_cast<bool>(session.load(make_elf({segment}))), "reload initial image");
+    check(session.memory()->read32(0x1010, value) && value == 0,
+          "reload restores zero-initialized BSS");
+}
+
+}  // namespace
+
+int main() {
+    test_loads_arm_elf_and_zero_fills_bss();
+    test_rejects_invalid_elf_shapes();
+    test_overlap_detection_and_transactional_output();
+    test_session_commands_and_failed_load_preservation();
+    test_stop_restart_preserves_guest_memory();
+    std::cout << "All aurora program tests passed.\n";
+    return EXIT_SUCCESS;
+}

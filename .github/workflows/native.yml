@@ -1,0 +1,30 @@
+name: Native tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        build-type: [Debug, Release]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure native tests
+        run: cmake -S . -B "build/${{ matrix.build-type }}" -DCMAKE_BUILD_TYPE=${{ matrix.build-type }} -DAURORA_BUILD_TESTS=ON
+
+      - name: Build native tests
+        run: cmake --build "build/${{ matrix.build-type }}" --parallel
+
+      - name: Run native tests
+        run: ctest --test-dir "build/${{ matrix.build-type }}" --output-on-failure

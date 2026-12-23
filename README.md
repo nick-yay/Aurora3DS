@@ -1,0 +1,68 @@
+# Aurora3DS
+
+Alvo de compatibilidade: Persona Q: Shadow of the Labyrinth (Nintendo 3DS), no Redmi 13C. Este é um objetivo futuro; o protótipo atual não executa o jogo nem tem desempenho validado no aparelho.
+
+Projeto experimental para uma futura implementação Android de Nintendo 3DS. O que existe hoje é apenas um diagnóstico: ainda não é um emulador funcional e **não executa jogos de 3DS**.
+
+## Estado atual
+
+- `core/`: biblioteca C++17 com memória limitada little-endian e um interpretador ARM muito pequeno. Implementa condições e flags NZCV, operações imediatas MOV/ADD/SUB/CMP/AND/ORR/EOR/BIC/MVN, B/BL e acessos byte/palavra por offset imediato no subconjunto suportado.
+- `platform/`: armazenamento de pixels para telas de 400 × 240 e 320 × 240, estado de botões/toque e uma fila limitada de amostras de áudio. Essas estruturas não renderizam gráficos nem produzem áudio.
+- `android/`: aplicativo de diagnóstico com dois painéis vazios, controles táteis demonstrativos e chamadas JNI para executar duas instruções no núcleo C++.
+- Os testes nativos cobrem os comportamentos implementados e seus limites. Há carregador ELF32 ARM estático para programas próprios e sessão de execução por orçamento. Não há carregador de jogos 3DS, firmware, sistema operacional de 3DS, GPU PICA200, DSP ou compatibilidade com jogos comerciais.
+
+## Compilar e executar testes nativos
+
+Requisitos: CMake 3.16 ou mais recente e um compilador C++17 (por exemplo, Visual Studio 2022 com a carga de trabalho de C++, GCC ou Clang).
+
+Na raiz do projeto:
+
+```powershell
+cmake -S . -B build -DAURORA_BUILD_TESTS=ON
+cmake --build build --config Release
+Push-Location build
+ctest -C Release --output-on-failure
+Pop-Location
+```
+
+Para compilar as bibliotecas sem os executáveis de teste, configure com `-DAURORA_BUILD_TESTS=OFF` (padrão). Os testes usam apenas a biblioteca padrão do C++.
+
+## Compilar o aplicativo Android
+
+Requisitos: JDK 17 ou mais recente, Gradle `9.4.1` instalado e disponível no `PATH`, Android SDK com a plataforma 36, NDK `28.2.13676358` e CMake `3.31.6`. O projeto usa Android Gradle Plugin `9.2.0` e não inclui Gradle Wrapper. No SDK Manager, instale a plataforma, o NDK e o CMake nessas versões. Configure o caminho do SDK localmente em `android/local.properties` com `sdk.dir`; esse arquivo fica fora do Git.
+
+No PowerShell, a partir da raiz do repositório:
+
+```powershell
+Push-Location android
+gradle :app:assembleDebug
+Pop-Location
+```
+
+Com um aparelho conectado e autorizado no `adb`, use `gradle :app:installDebug` para compilar e instalar. Se Gradle e todas as dependências do projeto já estiverem no cache local, acrescente `--offline` ao comando. O APK de diagnóstico é gerado em `android/app/build/outputs/apk/debug/app-debug.apk`. O build nativo Android inclui `arm64-v8a` e `x86_64`.
+
+O aplicativo mostra as proporções das telas e executa pelo JNI o diagnóstico `MOV r0, #7` seguido de `ADD r0, r0, #5`. Os controles na tela exibem feedback local; ainda não enviam entrada ao núcleo. Os painéis são áreas vazias, sem framebuffer ativo.
+
+## Validação pendente
+
+- [x] Compilar via NDK e executar as três suítes nativas por ADB no aparelho 23106RN0DA, Android 14, arm64-v8a. Consulte `docs/EXECUTION.md`.
+- [x] Gerar o APK de diagnóstico com `assembleDebug`; versões e evidências estão em [`docs/REVIEW.md`](docs/REVIEW.md).
+- [ ] Instalar em aparelho Android e confirmar o resultado do diagnóstico na tela. Aparelho pareado por Wi-Fi; validação do APK atualizado em andamento.
+
+## Estrutura
+
+```text
+core/       núcleo ARM e memória
+platform/   estruturas de framebuffer, entrada e fila de áudio
+android/    aplicativo Android de diagnóstico e ponte JNI
+PLAN.md     marcos e limites de escopo
+```
+
+Consulte `PLAN.md` para os próximos marcos; o diagnóstico Android não implica compatibilidade com software de 3DS.
+
+
+## Plano detalhado e execução
+
+O plano de três níveis está em [docs/PERSONA_Q_IMPLEMENTATION.md](docs/PERSONA_Q_IMPLEMENTATION.md): contratos e lotes de implementação, critérios reais de Persona Q e protocolo de desempenho no Redmi 13C. O progresso e as limitações verificadas ficam em [docs/EXECUTION.md](docs/EXECUTION.md). A matriz do jogo fica em [docs/compatibility/PERSONA_Q.md](docs/compatibility/PERSONA_Q.md).
+
+
