@@ -4,6 +4,7 @@ project(aurora_core LANGUAGES CXX)
 add_library(aurora_core STATIC
     src/core.cpp
     src/program.cpp
+    src/address_space.cpp
 )
 target_include_directories(aurora_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -20,5 +21,8 @@ if(AURORA_BUILD_TESTS)
     add_executable(aurora_program_tests tests/program_tests.cpp)
     target_link_libraries(aurora_program_tests PRIVATE aurora_core)
     add_test(NAME aurora_program_tests COMMAND aurora_program_tests)
+    add_executable(aurora_address_space_tests tests/address_space_tests.cpp)
+    target_link_libraries(aurora_address_space_tests PRIVATE aurora_core)
+    add_test(NAME aurora_address_space_tests COMMAND aurora_address_space_tests)
 endif()
 

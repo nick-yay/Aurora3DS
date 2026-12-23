@@ -54,3 +54,10 @@ Pendente externo: conteúdo adequado para teste de Persona Q e autorização de 
 - Hierarquia da interface após o toque confirmou: ELF32 ARM carregado e iniciado; limite de duas instruções; R0 = 0x0000000C; PC = 0x00001008; pausa, retomada e encerramento aprovados.
 - O texto do diagnóstico original foi substituído pelo resultado ELF; sua execução foi informada pelo usuário, sem captura separada do resultado anterior.
 - Instalação, abertura e caminho ELF pela interface estão validados no aparelho. Telas continuam sem renderização de jogo; Persona Q não foi executado.
+
+## Memória mapeada — próximo incremento
+
+AddressSpace independente adicionado: regiões alinhadas a 4 KiB, mapeamento esparso, permissões R/W/X, acessos 8/16/32 little-endian e fetch32 alinhado. Limite agregado de backing 64 MiB; unmap/protect exigem região inteira. CPU e carregador ainda usam Memory linear: integração é a próxima entrega.
+
+Revisão inicial corrigiu overflow uint64 em pedido de mapeamento e suprimiu movimento implícito com metadados inconsistentes. Runner NDK/ADB executou quatro suítes no aparelho Android: CPU, ELF/sessão, AddressSpace e plataforma, todas aprovadas. Não foi necessária atualização do APK para executar esses testes nativos; o aplicativo instalado mantém os diagnósticos existentes.
+Revisão Sol low: cópia por atribuição poderia deixar contabilidade inconsistente se a alocação falhasse. Como o módulo é propriedade da sessão, cópia e movimento estão desabilitados explicitamente. As quatro suítes foram repetidas e aprovadas após a correção.
