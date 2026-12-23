@@ -89,3 +89,11 @@ O CI do commit `4babbab` compilou em Debug e Release, mas `aurora_core_tests` fa
 `aurora_core_tests` ganhou casos de resultado e carry para LSL/LSR/ASR/ROR/RRX, com quantidades 0, 32 e acima de 32, e a recusa de MUL e de operandos PC. A nova suíte `aurora_kernel_tests` cobre `Scheduler`, `KernelObjectTable` e `GuestMemoryManager`.
 
 Em 23/12/2026, as cinco suítes compilaram para arm64-v8a e passaram no Redmi 13C (23106RN0DA) com `scripts/check-native.ps1`, por ADB via Wi-Fi. Isso encerra a repetição pendente dos testes com a CPU e o carregador ligados ao `AddressSpace`. O APK não foi recompilado nem reinstalado nesta etapa.
+
+## Primeiro programa em C com threads e SVC
+
+A CPU passou a executar código C comum compilado para ARMv6K, e `SVC` virou um evento tratado pelo novo `Kernel`. A sessão mapeia a pilha principal e delega a execução ao kernel. O programa próprio `core/fixtures/threads_demo.c` espera um evento com timeout, cria uma thread, dorme 1 ms, troca eventos, espera a thread terminar e encerra.
+
+Em 23/12/2026, as cinco suítes passaram no Redmi 13C. O teste de ponta a ponta confere as mensagens, a ordem das threads, `5! = 120` e a saída limpa, com o mesmo resultado para orçamentos de 1 e de 1000 instruções, e após stop/start e reload com as duas threads vivas. O APK com o botão "Executar programa em C (threads)" compilou e foi instalado no aparelho.
+
+Escolhas do projeto, não confirmadas em hardware: uma instrução por tick, tamanho e posição da pilha principal, `SleepThread(0)` como yield e encerramento do processo quando a última thread termina. Isto não é compatibilidade com homebrew nem com Persona Q.

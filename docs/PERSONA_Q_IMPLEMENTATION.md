@@ -102,3 +102,6 @@ Depois de ligar a CPU ao AddressSpace, o próximo incremento amplia o Operand2 A
 
 Essas primitivas ainda não constituem execução de jogos: faltam estado completo da CPU, exceções/SVC, despacho IPC, serviços, GPU, áudio e sistema de arquivos. A integração só será considerada pronta depois de revisão estática e build; a validação de Persona Q exige conteúdo e percurso identificados, ausentes nesta etapa.
 
+### Incremento seguinte — kernel ligado à CPU
+
+A sessão agora executa um programa próprio em C com duas threads, eventos e SVC, cobrindo partes dos lotes B e C. As chamadas implementadas estão em `docs/compatibility/SVC.md`. O próximo alvo natural é um `.3dsx` mínimo com libctru, que exige TLS, LDREX/STREX, VFP, `ControlMemory`, address arbiter e limites de recurso.
