@@ -40,3 +40,17 @@ Pendente externo: conteúdo adequado para teste de Persona Q e autorização de 
 - Build inicial encontrou função hex privada fora de escopo na nova função ELF; helper movido para namespace compartilhado, recompilação aprovada.
 - Instalação tentada por ADB, recusada pelo telefone com INSTALL_FAILED_USER_RESTRICTED. Interface ainda não validada; aguardando liberação no aparelho.
 
+
+## Instalação no aparelho concluída
+
+- Nova tentativa autorizada pelo usuário: `adb install -r` retornou Success.
+- MainActivity iniciada com sucesso; hierarquia da interface confirmou pacote com.aurora3ds.diagnostic e tela inicial do Aurora3DS.
+- O Android recusou injeção de toque via ADB (INJECT_EVENTS). Nenhuma configuração de segurança foi alterada; solicitado ao usuário executar os dois botões manualmente para conferir o resultado pela hierarquia da interface.
+- Isto resolve o bloqueio de instalação anterior. A verificação dos resultados visuais ainda está pendente.
+
+## Diagnóstico ELF confirmado pela interface
+
+- Usuário informou ter executado os dois botões.
+- Hierarquia da interface após o toque confirmou: ELF32 ARM carregado e iniciado; limite de duas instruções; R0 = 0x0000000C; PC = 0x00001008; pausa, retomada e encerramento aprovados.
+- O texto do diagnóstico original foi substituído pelo resultado ELF; sua execução foi informada pelo usuário, sem captura separada do resultado anterior.
+- Instalação, abertura e caminho ELF pela interface estão validados no aparelho. Telas continuam sem renderização de jogo; Persona Q não foi executado.

@@ -26,3 +26,11 @@ A revisão Sol low identificou validação de campos fixos MOV/MVN, sobreposiç�
 As três suítes foram compiladas com NDK e executadas por ADB no modelo 23106RN0DA, Android 14, arm64-v8a: CPU, ELF/sessão e plataforma aprovadas. Isso substitui o estado anterior de testes nativos pendentes; a execução do GCC no Windows continua bloqueada e não foi contornada.
 
 O APK atualizado compilou para arm64-v8a/x86_64. Instalação por ADB recusada pelo telefone (INSTALL_FAILED_USER_RESTRICTED); teste da interface permanece pendente de liberação. Não há validação de Persona Q.
+
+### Instalação posterior bem-sucedida
+
+Após nova autorização do usuário, o APK foi instalado (`adb install -r`: Success) e a Activity abriu no aparelho. A hierarquia da interface confirmou o aplicativo em primeiro plano. O dispositivo bloqueou toques injetados por ADB; os diagnósticos pela interface aguardam toque manual do usuário. Essa evidência substitui o bloqueio de instalação registrado acima.
+
+### Diagnóstico ELF confirmado na tela
+
+O usuário informou executar ambos os diagnósticos. A hierarquia da interface confirmou diretamente o resultado ELF: duas instruções, R0 = 0x0000000C, PC = 0x00001008, pausa/retomada/encerramento aprovados. O resultado anterior do diagnóstico original não foi capturado separadamente. Nenhum jogo comercial foi executado.

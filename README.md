@@ -47,7 +47,7 @@ O aplicativo mostra as proporções das telas e executa pelo JNI o diagnóstico 
 
 - [x] Compilar via NDK e executar as três suítes nativas por ADB no aparelho 23106RN0DA, Android 14, arm64-v8a. Consulte `docs/EXECUTION.md`.
 - [x] Gerar o APK de diagnóstico com `assembleDebug`; versões e evidências estão em [`docs/REVIEW.md`](docs/REVIEW.md).
-- [ ] Instalar em aparelho Android e confirmar o resultado do diagnóstico na tela. Aparelho pareado por Wi-Fi; validação do APK atualizado em andamento.
+- [x] Instalar e abrir o APK no aparelho; conferir na tela o diagnóstico ELF com R0 = 12, PC = 0x1008 e pausa/retomada/encerramento aprovados. O usuário também informou executar o diagnóstico original.
 
 ## Estrutura
 
@@ -64,5 +64,7 @@ Consulte `PLAN.md` para os próximos marcos; o diagnóstico Android não implica
 ## Plano detalhado e execução
 
 O plano de três níveis está em [docs/PERSONA_Q_IMPLEMENTATION.md](docs/PERSONA_Q_IMPLEMENTATION.md): contratos e lotes de implementação, critérios reais de Persona Q e protocolo de desempenho no Redmi 13C. O progresso e as limitações verificadas ficam em [docs/EXECUTION.md](docs/EXECUTION.md). A matriz do jogo fica em [docs/compatibility/PERSONA_Q.md](docs/compatibility/PERSONA_Q.md).
+
+
 
 
