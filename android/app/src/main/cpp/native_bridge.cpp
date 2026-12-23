@@ -3,9 +3,12 @@
 #include <aurora/core.hpp>
 #include <aurora/program.hpp>
 
+#include "threads_demo_elf.hpp"
+
 #include <cstdint>
 #include <exception>
 #include <iomanip>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -19,6 +22,7 @@ constexpr std::uint32_t kExpectedR0 = 12;
 constexpr std::uint32_t kExpectedProgramCounter = 8;
 constexpr std::uint32_t kElfExpectedProgramCounter = 0x1008;
 constexpr std::size_t kElfCodeOffset = 0x100;
+constexpr std::size_t kThreadsDemoBudget = 100000;
 
 std::string hex(std::uint32_t value) {
     std::ostringstream output;
@@ -192,6 +196,54 @@ std::string run_elf_diagnostic() {
     return message.str();
 }
 
+std::string describe_stop(const aurora::RunResult& result) {
+    switch (result.status) {
+    case aurora::RunStatus::process_exited:
+        return "o programa encerrou normalmente";
+    case aurora::RunStatus::step_limit_reached:
+        return "limite de instruções alcançado";
+    case aurora::RunStatus::unsupported_instruction:
+        return "instrução sem suporte " + hex(result.instruction) +
+               " em " + hex(result.address);
+    case aurora::RunStatus::memory_fault:
+        return "falha de memória na instrução em " + hex(result.address);
+    case aurora::RunStatus::guest_break:
+        return "o programa detectou um erro e chamou Break em " + hex(result.address);
+    case aurora::RunStatus::deadlock:
+        return "todas as threads ficaram bloqueadas";
+    case aurora::RunStatus::supervisor_call:
+    case aurora::RunStatus::unsupported_supervisor_call:
+        return "SVC sem suporte " + hex(result.instruction & 0x00FFFFFFU) +
+               " em " + hex(result.address);
+    case aurora::RunStatus::kernel_failure:
+        return "limite interno do kernel em " + hex(result.address);
+    }
+    return "motivo desconhecido";
+}
+
+std::string run_threads_demo() {
+    aurora::Session session;
+    const aurora::ProgramLoadResult loaded = session.load(
+        {std::begin(aurora::fixtures::threads_demo_elf),
+         std::end(aurora::fixtures::threads_demo_elf)});
+    if (!loaded) {
+        return "Falha ao carregar o programa em C: " + loaded.diagnostic;
+    }
+    if (!session.start()) {
+        return "Não foi possível iniciar o programa em C.";
+    }
+    const std::optional<aurora::RunResult> result = session.run_for(kThreadsDemoBudget);
+    if (!result) {
+        return "O programa em C não retornou resultado.";
+    }
+
+    std::ostringstream message;
+    message << session.debug_output()
+            << "Instruções executadas: " << result->steps_executed << '\n'
+            << "Parada: " << describe_stop(*result) << '.';
+    return message.str();
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -225,5 +277,21 @@ Java_com_aurora3ds_diagnostic_MainActivity_nativeRunElfDiagnostic(
     } catch (...) {
         return to_java_string(
             environment, "Falha inesperada ao executar o ELF de teste.");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_aurora3ds_diagnostic_MainActivity_nativeRunThreadsDemo(
+    JNIEnv* environment,
+    jobject) {
+    try {
+        return to_java_string(environment, run_threads_demo());
+    } catch (const std::exception& error) {
+        return to_java_string(
+            environment,
+            std::string("Exceção ao executar o programa em C: ") + error.what());
+    } catch (...) {
+        return to_java_string(
+            environment, "Falha inesperada ao executar o programa em C.");
     }
 }

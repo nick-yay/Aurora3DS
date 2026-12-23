@@ -167,6 +167,12 @@ class MainActivity : Activity() {
             },
             marginParams(top = 8)
         )
+        card.addView(
+            button("Executar programa em C (threads)", false).apply {
+                setOnClickListener { runThreadsDemo() }
+            },
+            marginParams(top = 8)
+        )
     }
 
     private fun buildController(parent: LinearLayout) {
@@ -286,6 +292,18 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun runThreadsDemo() {
+        if (!nativeAvailable) {
+            diagnosticStatus.text = "Diagnóstico nativo indisponível neste build."
+            return
+        }
+        diagnosticStatus.text = try {
+            nativeRunThreadsDemo()
+        } catch (error: UnsatisfiedLinkError) {
+            "Falha ao chamar o programa em C: " + error.message
+        }
+    }
+
     private fun applySystemInsets(root: View) {
         if (Build.VERSION.SDK_INT < 35) return
 
@@ -378,6 +396,7 @@ class MainActivity : Activity() {
     private external fun nativeResetDiagnostic(): String
     private external fun nativeRunDiagnostic(): String
     private external fun nativeRunElfDiagnostic(): String
+    private external fun nativeRunThreadsDemo(): String
 }
 
 private class ScreenPlaceholder(
