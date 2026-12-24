@@ -791,7 +791,6 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
         const bool base_is_lowest = (list & ((1U << base_index) - 1U)) == 0;
 
         if (user_or_exception_form || list == 0 || base_index == 15U ||
-            (!load && pc_in_list) ||
             (writeback && base_in_list && (load || !base_is_lowest))) {
             return {StepStatus::unsupported_instruction, address, instruction};
         }
@@ -829,14 +828,21 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
         }
 
         transfer_address = first_address;
-        for (unsigned index = 0; index < registers_.size(); ++index) {
+        for (unsigned index = 0; index < 16U; ++index) {
             if ((list & (1U << index)) == 0) {
                 continue;
             }
             if (load) {
-                registers_[index] = values[index];
-            } else if (!memory.write32(transfer_address, registers_[index])) {
-                return {StepStatus::memory_fault, address, instruction};
+                if (index != 15U) {
+                    registers_[index] = values[index];
+                }
+            } else {
+                // The architecture lets an implementation store PC as +8 or +12.
+                const std::uint32_t value =
+                    index == 15U ? address + 8U : registers_[index];
+                if (!memory.write32(transfer_address, value)) {
+                    return {StepStatus::memory_fault, address, instruction};
+                }
             }
             transfer_address += 4U;
         }

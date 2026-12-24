@@ -739,6 +739,14 @@ void test_load_store_multiple_modes() {
     check(cpu.set_register(0, 8) && cpu.step(memory).status == aurora::StepStatus::executed &&
               read_register(cpu, 0) == 8 && read_register(cpu, 1) == 5,
           "LDM without writeback may load its base");
+
+    check(memory.write32(0, 0xE8808002U), "write STM r0, {r1, pc}");
+    cpu.reset();
+    check(cpu.set_register(0, 16) && cpu.set_register(1, 5), "set STM registers");
+    check(cpu.step(memory).status == aurora::StepStatus::executed &&
+              read_word(memory, 16) == 5 && read_word(memory, 20) == 8 &&
+              cpu.program_counter() == 4,
+          "STM stores PC as the instruction address plus 8");
 }
 
 void test_load_store_multiple_faults_are_atomic() {
@@ -793,7 +801,6 @@ void test_rejected_encodings_are_atomic() {
         0xE89F0003U,  // LDM with PC base
         0xE8B00003U,  // LDM r0!, {r0, r1}
         0xE8A10003U,  // STM r1!, {r0, r1}
-        0xE8808000U,  // STM {pc}
         0xE580F000U,  // STR pc
         0xE5C0F000U,  // STRB pc
         0xE5D0F000U,  // LDRB pc
