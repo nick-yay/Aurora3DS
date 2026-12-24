@@ -1,14 +1,16 @@
 /*
  * Aurora3DS guest fixture: a real .3dsx linked with unmodified libctru.
  *
- * libctru's crt0, heaps, TLS, locks and threads run as shipped. Only the weak
- * __appInit/__appExit are replaced, because they start system services over
- * IPC, which Aurora3DS does not implement yet.
+ * libctru's crt0, heaps, TLS, locks and threads run as shipped. The scoped
+ * __appInit/__appExit call libctru's SRV and APT lifecycle APIs; HID and FS
+ * startup stay out of this fixture until those services are implemented.
  *
  * Built by .github/workflows/fixtures.yml. Any unexpected result ends in
  * svcBreak; success ends in a normal exit from main.
  */
 #include <3ds.h>
+#include <3ds/services/apt.h>
+#include <3ds/srv.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,8 +18,18 @@
 
 #define ROUNDS 4
 
-void __appInit(void) {}
-void __appExit(void) {}
+static Result srv_init_result;
+static Result apt_init_result;
+
+void __appInit(void) {
+    srv_init_result = srvInit();
+    apt_init_result = R_SUCCEEDED(srv_init_result) ? aptInit() : srv_init_result;
+}
+
+void __appExit(void) {
+    if (R_SUCCEEDED(apt_init_result)) aptExit();
+    if (R_SUCCEEDED(srv_init_result)) srvExit();
+}
 
 static LightLock lock;
 static LightEvent ready;
@@ -55,6 +67,10 @@ int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     char text[96];
+    require(R_SUCCEEDED(srv_init_result));
+    say("ctru: srv init ok");
+    require(R_SUCCEEDED(apt_init_result) && aptIsActive());
+    say("ctru: apt init ok");
     say("ctru: main start");
 
     char *block = malloc(100000);

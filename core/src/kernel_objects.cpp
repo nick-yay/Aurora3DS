@@ -1,6 +1,7 @@
 #include <aurora/kernel_objects.hpp>
 
 #include <algorithm>
+#include <limits>
 
 namespace aurora {
 
@@ -37,6 +38,28 @@ KernelObjectResult KernelObjectTable::create_event(bool manual_reset,
                                                    KernelHandle& out) noexcept {
     return allocate_with_handle(KernelObjectType::event, manual_reset,
                                 initially_signaled, out);
+}
+
+KernelObjectResult KernelObjectTable::create_mutex(bool initially_locked,
+                                                   std::uint64_t owner,
+                                                   KernelHandle& out) noexcept {
+    if (initially_locked && owner == 0) {
+        return {KernelObjectStatus::invalid_owner};
+    }
+    const KernelObjectResult created =
+        allocate_with_handle(KernelObjectType::mutex, false, false, out);
+    if (!created || !initially_locked) {
+        return created;
+    }
+    KernelObjectId id = 0;
+    if (!lookup(out, id)) {
+        return {KernelObjectStatus::invalid_handle};
+    }
+    Object& target = object(id);
+    target.mutex_owner = owner;
+    target.mutex_lock_count = 1;
+    retain(id);  // The lock keeps the object alive if its handle is closed.
+    return {};
 }
 
 KernelObjectResult KernelObjectTable::create_stateless(KernelObjectType type,
@@ -121,6 +144,85 @@ KernelObjectResult KernelObjectTable::reset_event(KernelHandle handle) noexcept 
         set_signaled(id, false);
     }
     return found;
+}
+
+bool KernelObjectTable::try_acquire_mutex(KernelObjectId id,
+                                          std::uint64_t owner) noexcept {
+    if (id == 0 || id > objects_.size() || owner == 0) {
+        return false;
+    }
+    Object& target = object(id);
+    if (target.references == 0 || target.type != KernelObjectType::mutex) {
+        return false;
+    }
+    if (target.mutex_owner == owner) {
+        if (target.mutex_lock_count == std::numeric_limits<std::uint32_t>::max()) {
+            return false;
+        }
+        ++target.mutex_lock_count;
+        return true;
+    }
+    if (target.mutex_owner != 0) {
+        return false;
+    }
+    target.mutex_owner = owner;
+    target.mutex_lock_count = 1;
+    retain(id);  // Keep a locked mutex alive after the last handle closes.
+    return true;
+}
+
+KernelObjectResult KernelObjectTable::release_mutex(KernelObjectId id,
+                                                    std::uint64_t owner,
+                                                    bool& became_unlocked) noexcept {
+    became_unlocked = false;
+    if (id == 0 || id > objects_.size() || object(id).references == 0) {
+        return {KernelObjectStatus::invalid_handle};
+    }
+    Object& target = object(id);
+    if (target.type != KernelObjectType::mutex) {
+        return {KernelObjectStatus::wrong_type};
+    }
+    if (owner == 0 || target.mutex_owner != owner || target.mutex_lock_count == 0) {
+        return {KernelObjectStatus::invalid_owner};
+    }
+    if (--target.mutex_lock_count == 0) {
+        target.mutex_owner = 0;
+        became_unlocked = true;
+        release(id);  // Release the reference taken by the first acquisition.
+    }
+    return {};
+}
+
+KernelObjectResult KernelObjectTable::abandon_mutex(KernelObjectId id,
+                                                    std::uint64_t owner) noexcept {
+    if (id == 0 || id > objects_.size() || object(id).references == 0) {
+        return {KernelObjectStatus::invalid_handle};
+    }
+    Object& target = object(id);
+    if (target.type != KernelObjectType::mutex) {
+        return {KernelObjectStatus::wrong_type};
+    }
+    if (owner == 0 || target.mutex_owner != owner || target.mutex_lock_count == 0) {
+        return {KernelObjectStatus::invalid_owner};
+    }
+    target.mutex_owner = 0;
+    target.mutex_lock_count = 0;
+    release(id);
+    return {};
+}
+
+bool KernelObjectTable::mutex_owned_by(KernelObjectId id,
+                                       std::uint64_t owner) const noexcept {
+    if (id == 0 || id > objects_.size() || owner == 0) {
+        return false;
+    }
+    const Object& target = object(id);
+    return target.references != 0 && target.type == KernelObjectType::mutex &&
+           target.mutex_owner == owner && target.mutex_lock_count != 0;
+}
+
+std::size_t KernelObjectTable::object_capacity() const noexcept {
+    return objects_.size();
 }
 
 KernelEventWaitResult KernelObjectTable::try_wait_event(KernelHandle handle) noexcept {

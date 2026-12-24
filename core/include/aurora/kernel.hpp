@@ -71,6 +71,11 @@ private:
         KernelObjectId waiting_on = 0;
         std::uint32_t wait_address = 0;  // Used only by address arbiter waits.
         std::uint64_t wait_sequence = 0;
+        std::array<KernelObjectId, max_handles> wait_objects{};
+        std::array<std::uint32_t, max_handles> wait_indices{};
+        std::size_t wait_object_count = 0;
+        std::uint32_t wait_output_index = 0;
+        bool wait_has_index = false;
     };
 
     // A region mapped by ControlMemory.
@@ -93,6 +98,8 @@ private:
     Stop send_sync_request(AddressSpace& memory) noexcept;
     Stop dispatch_srq(AddressSpace& memory, const IpcMessageView& message,
                       std::uint32_t command_address) noexcept;
+    Stop dispatch_apt(AddressSpace& memory, const IpcMessageView& message,
+                      std::uint32_t command_address) noexcept;
     Stop control_memory(AddressSpace& memory) noexcept;
     Stop create_thread(AddressSpace& memory) noexcept;
     Stop exit_thread() noexcept;
@@ -104,11 +111,17 @@ private:
     Stop get_resource_limit() noexcept;
     Stop get_resource_limit_values(AddressSpace& memory, bool current) noexcept;
     Stop handle_call(std::uint32_t number) noexcept;
+    Stop create_mutex() noexcept;
+    Stop release_mutex() noexcept;
     Stop wait_synchronization() noexcept;
+    Stop wait_synchronization_n(AddressSpace& memory) noexcept;
     Stop output_debug_string(const AddressSpace& memory) noexcept;
     Stop schedule() noexcept;
     Stop block_current(KernelObjectId object, std::uint64_t timeout,
                        std::uint32_t address) noexcept;
+    Stop block_current_many(const KernelObjectId* objects,
+                            const std::uint32_t* indices, std::size_t count,
+                            std::uint64_t timeout, bool returns_index) noexcept;
 
     bool prepare_tls(AddressSpace& memory, std::size_t index) noexcept;
     bool find_waiter(KernelObjectId object, std::uint32_t address, bool by_priority,
@@ -116,7 +129,8 @@ private:
     bool lookup(KernelHandle handle, KernelObjectType type,
                 KernelObjectId& out) const noexcept;
     bool signal(KernelObjectId object) noexcept;
-    bool wake(std::size_t index) noexcept;
+    bool handoff_mutex(KernelObjectId object) noexcept;
+    bool wake(std::size_t index, KernelObjectId object) noexcept;
     void end_wait(std::size_t index, std::uint32_t result) noexcept;
     bool advance_toward(std::uint64_t limit) noexcept;
     bool deadline_after(std::uint64_t nanoseconds,
@@ -131,6 +145,10 @@ private:
     std::vector<ThreadId> expired_;
     std::vector<Heap> heaps_;
     std::array<ServiceSession, max_handles + 2U * max_threads> service_sessions_{};
+    // APT keeps the process-wide lock and startup parameter across the fresh
+    // service sessions that libctru opens for each command.
+    KernelObjectId apt_lock_object_ = 0;
+    bool apt_wakeup_pending_ = false;
     std::string debug_output_;
     std::size_t current_ = 0;
     std::size_t live_threads_ = 0;

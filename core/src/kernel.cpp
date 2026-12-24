@@ -1,6 +1,7 @@
 #include <aurora/kernel.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 
 namespace aurora {
@@ -16,6 +17,7 @@ constexpr std::uint32_t kResultMisalignedAddress = 0xD8E007F1U;
 constexpr std::uint32_t kResultInvalidAddress = 0xE0E01BF5U;
 constexpr std::uint32_t kResultOutOfMemory = 0xC860180AU;
 constexpr std::uint32_t kResultInvalidPermissions = 0xD9001814U;
+constexpr std::uint32_t kResultSrvAccessDenied = 0xD8E06406U;
 
 constexpr std::uint32_t kCurrentThreadHandle = 0xFFFF8000U;
 constexpr std::uint32_t kCurrentProcessHandle = 0xFFFF8001U;
@@ -66,6 +68,8 @@ bool Kernel::reset(AddressSpace& memory, std::uint32_t entry_point,
     }
     heaps_.clear();
     service_sessions_.fill(ServiceSession{});
+    apt_lock_object_ = 0;
+    apt_wakeup_pending_ = false;
     current_ = 0;
     live_threads_ = 0;
     next_wait_sequence_ = 0;
@@ -180,16 +184,44 @@ bool Kernel::advance_toward(std::uint64_t limit) noexcept {
 
 void Kernel::end_wait(std::size_t index, std::uint32_t result) noexcept {
     Thread& thread = threads_[index];
+    if (thread.wait_has_index && result != kResultSuccess) {
+        if (index == current_) {
+            cpu_.set_register(1, 0xFFFFFFFFU);
+        } else {
+            thread.context.registers[1] = 0xFFFFFFFFU;
+        }
+    }
     if (index == current_) {
         cpu_.set_register(0, result);
     } else {
         thread.context.registers[0] = result;
     }
-    objects_.release(thread.waiting_on);
+    for (std::size_t wait = 0; wait < thread.wait_object_count; ++wait) {
+        objects_.release(thread.wait_objects[wait]);
+        thread.wait_objects[wait] = 0;
+        thread.wait_indices[wait] = 0;
+    }
+    thread.wait_object_count = 0;
     thread.waiting_on = 0;
+    thread.wait_address = 0;
+    thread.wait_has_index = false;
 }
 
-bool Kernel::wake(std::size_t index) noexcept {
+bool Kernel::wake(std::size_t index, KernelObjectId object) noexcept {
+    Thread& thread = threads_[index];
+    if (thread.wait_has_index) {
+        for (std::size_t wait = 0; wait < thread.wait_object_count; ++wait) {
+            if (thread.wait_objects[wait] == object) {
+                thread.wait_output_index = thread.wait_indices[wait];
+                if (index == current_) {
+                    cpu_.set_register(1, thread.wait_output_index);
+                } else {
+                    thread.context.registers[1] = thread.wait_output_index;
+                }
+                break;
+            }
+        }
+    }
     end_wait(index, kResultSuccess);
     return scheduler_.cancel_wait(threads_[index].id) == SchedulerStatus::success;
 }
@@ -215,7 +247,17 @@ bool Kernel::find_waiter(KernelObjectId object, std::uint32_t address, bool by_p
     std::uint32_t selected_priority = 0;
     for (std::size_t index = 0; index < threads_.size(); ++index) {
         const Thread& thread = threads_[index];
-        if (thread.waiting_on != object || thread.wait_address != address) {
+        if (thread.wait_address != address) {
+            continue;
+        }
+        bool waits_on_object = false;
+        for (std::size_t wait = 0; wait < thread.wait_object_count; ++wait) {
+            if (thread.wait_objects[wait] == object) {
+                waits_on_object = true;
+                break;
+            }
+        }
+        if (!waits_on_object) {
             continue;
         }
         std::uint32_t priority = 0;
@@ -248,9 +290,9 @@ bool Kernel::signal(KernelObjectId object) noexcept {
         }
         if (oneshot) {
             objects_.set_signaled(object, false);
-            return wake(*selected);
+            return wake(*selected, object);
         }
-        if (!wake(*selected)) {
+        if (!wake(*selected, object)) {
             return false;
         }
     }
@@ -299,6 +341,8 @@ Kernel::Stop Kernel::supervisor_call(AddressSpace& memory,
     case 0x09U: return exit_thread();
     case 0x0AU: return sleep_thread();
     case 0x0BU: return get_thread_priority();
+    case 0x13U: return create_mutex();
+    case 0x14U: return release_mutex();
     case 0x17U: return create_event();
     case 0x18U:
     case 0x19U:
@@ -306,6 +350,7 @@ Kernel::Stop Kernel::supervisor_call(AddressSpace& memory,
     case 0x21U: return create_address_arbiter();
     case 0x22U: return arbitrate_address(memory);
     case 0x24U: return wait_synchronization();
+    case 0x25U: return wait_synchronization_n(memory);
     case 0x2DU: return connect_to_port(memory);
     case 0x28U: {
         const std::uint64_t tick = current_tick();
@@ -324,7 +369,8 @@ Kernel::Stop Kernel::supervisor_call(AddressSpace& memory,
 }
 
 Kernel::Stop Kernel::connect_to_port(AddressSpace& memory) noexcept {
-    const std::uint32_t output_address = argument(0);
+    // libctru passes out* in r0 and the name in r1, then stores the SVC's r1
+    // result through out*. Return the handle in r1; the wrapper owns the store.
     const std::uint32_t name_address = argument(1);
     char name[9]{};
     std::size_t length = 0;
@@ -363,12 +409,8 @@ Kernel::Stop Kernel::connect_to_port(AddressSpace& memory) noexcept {
         return RunStatus::kernel_failure;
     }
     service_sessions_[object - 1U] = {object, ServiceKind::srv};
-    if (!memory.write32(output_address, handle.value)) {
-        service_sessions_[object - 1U] = ServiceSession{};
-        objects_.close(handle);
-        return RunStatus::memory_fault;
-    }
     set_result(kResultSuccess);
+    cpu_.set_register(1, handle.value);
     return std::nullopt;
 }
 
@@ -407,9 +449,9 @@ Kernel::Stop Kernel::send_sync_request(AddressSpace& memory) noexcept {
         IpcParseStatus::success) {
         return RunStatus::unsupported_supervisor_call;
     }
-    if (service_sessions_[object - 1U].service != ServiceKind::srv) {
-        // APT command semantics are deliberately not guessed yet.
-        return RunStatus::unsupported_supervisor_call;
+    if (service_sessions_[object - 1U].service == ServiceKind::apt) {
+        return dispatch_apt(memory, message,
+                            static_cast<std::uint32_t>(command_address));
     }
     return dispatch_srq(memory, message,
                         static_cast<std::uint32_t>(command_address));
@@ -455,7 +497,19 @@ Kernel::Stop Kernel::dispatch_srq(AddressSpace& memory,
     const bool apt_application = name_length == 5U && name[0] == 'A' &&
         name[1] == 'P' && name[2] == 'T' && name[3] == ':' && name[4] == 'A';
     if (!apt_user && !apt_application) {
-        return RunStatus::unsupported_supervisor_call;
+        // libctru first probes APT:S and falls back to APT:A/APT:U on this
+        // normal SRV error response.
+        const std::uint32_t reply[] = {
+            make_ipc_header(5U, 1U, 0U), kResultSrvAccessDenied};
+        for (std::size_t index = 0; index < std::size(reply); ++index) {
+            if (!memory.write32(command_address +
+                                    static_cast<std::uint32_t>(index * 4U),
+                                reply[index])) {
+                return RunStatus::memory_fault;
+            }
+        }
+        set_result(kResultSuccess);
+        return std::nullopt;
     }
 
     KernelHandle service_handle{};
@@ -483,6 +537,188 @@ Kernel::Stop Kernel::dispatch_srq(AddressSpace& memory,
     }
     set_result(kResultSuccess);
     return std::nullopt;
+}
+
+Kernel::Stop Kernel::dispatch_apt(AddressSpace& memory,
+                                  const IpcMessageView& message,
+                                  std::uint32_t command_address) noexcept {
+    const auto write_reply = [&](const std::uint32_t* words,
+                                 std::size_t count) -> Stop {
+        for (std::size_t index = 0; index < count; ++index) {
+            const std::uint64_t address =
+                static_cast<std::uint64_t>(command_address) + index * 4U;
+            if (address >= (std::uint64_t{1} << 32U) ||
+                !memory.write32(static_cast<std::uint32_t>(address), words[index])) {
+                return RunStatus::memory_fault;
+            }
+        }
+        set_result(kResultSuccess);
+        return std::nullopt;
+    };
+
+    switch (message.command_id) {
+    case 0x01U: {  // APT:GetLockHandle
+        if (message.normal_parameter_count != 1U ||
+            message.translated_word_count != 0U) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        KernelHandle lock{};
+        if (apt_lock_object_ == 0) {
+            if (!objects_.create_mutex(false, 0, lock) ||
+                !objects_.lookup(lock, apt_lock_object_) || apt_lock_object_ == 0) {
+                if (lock) {
+                    objects_.close(lock);
+                }
+                return RunStatus::kernel_failure;
+            }
+            objects_.retain(apt_lock_object_);
+        } else if (!objects_.open_handle(apt_lock_object_, lock)) {
+            return RunStatus::kernel_failure;
+        }
+        const std::uint32_t reply[] = {
+            make_ipc_header(0x01U, 3U, 2U), kResultSuccess, 0U, 0U, 0U,
+            lock.value};
+        const Stop status = write_reply(reply, std::size(reply));
+        if (status) {
+            objects_.close(lock);
+        }
+        return status;
+    }
+    case 0x02U: {  // APT:Initialize
+        if (message.normal_parameter_count != 2U ||
+            message.translated_word_count != 0U ||
+            (message.normal_parameters[1] & 7U) > 6U) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        KernelHandle notification{};
+        KernelHandle resume{};
+        if (!objects_.create_event(false, false, notification)) {
+            return RunStatus::kernel_failure;
+        }
+        if (!objects_.create_event(false, true, resume)) {
+            objects_.close(notification);
+            return RunStatus::kernel_failure;
+        }
+        const std::uint32_t reply[] = {
+            make_ipc_header(0x02U, 1U, 3U), kResultSuccess, 0x04000000U,
+            notification.value, resume.value};
+        const Stop status = write_reply(reply, std::size(reply));
+        if (status) {
+            objects_.close(notification);
+            objects_.close(resume);
+        } else {
+            apt_wakeup_pending_ = true;
+        }
+        return status;
+    }
+    case 0x03U:  // APT:Enable
+    case 0x04U:  // APT:Finalize
+    case 0x22U:  // APT:PrepareToCloseApplication
+    case 0x43U:  // APT:NotifyToWait
+        if (message.normal_parameter_count != 1U ||
+            message.translated_word_count != 0U) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        if (message.command_id == 0x03U &&
+            (message.normal_parameters[0] & 7U) > 6U) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        {
+            const std::uint32_t reply[] = {
+                make_ipc_header(message.command_id, 1U, 0U), kResultSuccess};
+            const Stop status = write_reply(reply, std::size(reply));
+            if (!status && message.command_id == 0x04U) {
+                apt_wakeup_pending_ = false;
+            }
+            return status;
+        }
+    case 0x0EU: {  // APT:GlanceParameter leaves the startup WAKEUP pending.
+        if (message.normal_parameter_count != 2U ||
+            message.translated_word_count != 0U ||
+            message.normal_parameters[1] > 0x1000U) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        const std::uint32_t reply[] = {
+            make_ipc_header(0x0EU, 4U, 4U), kResultSuccess, 0U,
+            apt_wakeup_pending_ ? 1U : 0U, 0U, 0U, 0U, 2U, 0U};
+        return write_reply(reply, std::size(reply));
+    }
+    case 0x0DU: {  // APT:ReceiveParameter, one startup wake-up only.
+        if (message.normal_parameter_count != 2U ||
+            message.translated_word_count != 0U ||
+            message.normal_parameters[1] > 0x1000U) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        if (!apt_wakeup_pending_) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        const std::uint32_t reply[] = {
+            make_ipc_header(0x0DU, 4U, 4U), kResultSuccess, 0U, 1U, 0U,
+            0x10U, 0U, 2U, 0U};
+        const Stop status = write_reply(reply, std::size(reply));
+        if (!status) {
+            apt_wakeup_pending_ = false;
+        }
+        return status;
+    }
+    case 0x27U: {  // APT:CloseApplication with no parameter or handle.
+        if (message.normal_parameter_count != 1U ||
+            message.translated_word_count != 4U ||
+            message.normal_parameters[0] != 0U ||
+            message.translated_parameters[0] != 0U ||
+            message.translated_parameters[1] != 0U ||
+            message.translated_parameters[2] != 2U ||
+            message.translated_parameters[3] != 0U) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        const std::uint32_t reply[] = {
+            make_ipc_header(0x27U, 1U, 0U), kResultSuccess};
+        return write_reply(reply, std::size(reply));
+    }
+    case 0x4BU: {  // APT:AppletUtility, startup transition operations only.
+        if (message.normal_parameter_count != 3U ||
+            message.translated_word_count != 2U) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        const std::uint32_t utility_id = message.normal_parameters[0];
+        const std::uint32_t input_size = message.normal_parameters[1];
+        const std::uint32_t output_size = message.normal_parameters[2];
+        const bool sleep_if_shell_closed = utility_id == 4U && input_size == 1U;
+        const bool unlock_transition = utility_id == 7U && input_size == 4U;
+        if ((!sleep_if_shell_closed && !unlock_transition) || output_size != 1U) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        const std::uint32_t expected_descriptor =
+            (input_size << 14U) | (1U << 10U) | 0x2U;
+        if (message.translated_parameters[0] != expected_descriptor) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        const std::uint64_t static_buffers =
+            static_cast<std::uint64_t>(cpu_.save_state().thread_pointer) + 0x180U;
+        if (static_buffers + 8U > (std::uint64_t{1} << 32U)) {
+            return RunStatus::memory_fault;
+        }
+        std::uint32_t output_descriptor = 0;
+        std::uint32_t output_address = 0;
+        if (!memory.read32(static_cast<std::uint32_t>(static_buffers),
+                           output_descriptor) ||
+            !memory.read32(static_cast<std::uint32_t>(static_buffers + 4U),
+                           output_address)) {
+            return RunStatus::memory_fault;
+        }
+        if (output_descriptor != ((output_size << 14U) | 0x2U)) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        if (!memory.write8(output_address, 0U)) {
+            return RunStatus::memory_fault;
+        }
+        const std::uint32_t reply[] = {
+            make_ipc_header(0x4BU, 2U, 0U), kResultSuccess, kResultSuccess};
+        return write_reply(reply, std::size(reply));
+    }
+    default:
+        return RunStatus::unsupported_supervisor_call;
+    }
 }
 
 // Only whole-region FREE, ALLOC, and linear ALLOC. Requests whose hardware
@@ -604,6 +840,14 @@ Kernel::Stop Kernel::create_thread(AddressSpace& memory) noexcept {
 
 Kernel::Stop Kernel::exit_thread() noexcept {
     Thread& thread = threads_[current_];
+    for (KernelObjectId object = 1; object <= objects_.object_capacity(); ++object) {
+        if (!objects_.mutex_owned_by(object, thread.id)) {
+            continue;
+        }
+        if (!objects_.abandon_mutex(object, thread.id) || !handoff_mutex(object)) {
+            return RunStatus::kernel_failure;
+        }
+    }
     if (!signal(thread.object) ||
         scheduler_.exit_thread(thread.id) != SchedulerStatus::success) {
         return RunStatus::kernel_failure;
@@ -674,6 +918,44 @@ Kernel::Stop Kernel::create_event() noexcept {
     return std::nullopt;
 }
 
+Kernel::Stop Kernel::create_mutex() noexcept {
+    const std::uint32_t initially_locked = argument(1);
+    if (initially_locked > 1U) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    KernelHandle handle;
+    if (!objects_.create_mutex(initially_locked != 0, threads_[current_].id, handle)) {
+        return RunStatus::kernel_failure;
+    }
+    set_result(kResultSuccess);
+    cpu_.set_register(1, handle.value);
+    return std::nullopt;
+}
+
+Kernel::Stop Kernel::release_mutex() noexcept {
+    const KernelHandle handle{argument(0)};
+    if (is_pseudo_handle(handle.value)) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    KernelObjectId object = 0;
+    if (!lookup(handle, KernelObjectType::mutex, object)) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+    bool became_unlocked = false;
+    const KernelObjectResult result =
+        objects_.release_mutex(object, threads_[current_].id, became_unlocked);
+    if (!result) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+    if (became_unlocked && !handoff_mutex(object)) {
+        return RunStatus::kernel_failure;
+    }
+    set_result(kResultSuccess);
+    return std::nullopt;
+}
+
 Kernel::Stop Kernel::create_address_arbiter() noexcept {
     KernelHandle handle;
     if (!objects_.create_stateless(KernelObjectType::address_arbiter, handle)) {
@@ -716,7 +998,7 @@ Kernel::Stop Kernel::arbitrate_address(const AddressSpace& memory) noexcept {
             if (!selected) {
                 break;
             }
-            if (!wake(*selected)) {
+            if (!wake(*selected, arbiter)) {
                 return RunStatus::kernel_failure;
             }
         }
@@ -847,16 +1129,117 @@ Kernel::Stop Kernel::wait_synchronization() noexcept {
     }
 
     KernelObjectId object = 0;
-    if (!lookup(handle, KernelObjectType::event, object) &&
-        !lookup(handle, KernelObjectType::thread, object)) {
+    KernelObjectType type = KernelObjectType::event;
+    if (!objects_.type_of(handle, type) ||
+        (type != KernelObjectType::event && type != KernelObjectType::thread &&
+         type != KernelObjectType::mutex) ||
+        !objects_.lookup(handle, object)) {
         set_result(kResultInvalidHandle);
         return std::nullopt;
     }
-    if (objects_.try_acquire(object)) {
+    const bool acquired = type == KernelObjectType::mutex
+                              ? objects_.try_acquire_mutex(object, threads_[current_].id)
+                              : objects_.try_acquire(object);
+    if (acquired) {
         set_result(kResultSuccess);
         return std::nullopt;
     }
     return block_current(object, timeout, 0);
+}
+
+Kernel::Stop Kernel::wait_synchronization_n(AddressSpace& memory) noexcept {
+    const std::uint32_t timeout_low = argument(0);
+    const std::uint32_t handles_address = argument(1);
+    const std::uint32_t count = argument(2);
+    const std::uint32_t wait_all = argument(3);
+    const std::uint64_t timeout = join_words(timeout_low, argument(4));
+    if (count == 0 || count > max_handles || wait_all > 1U) {
+        set_result(kResultInvalidEnum);
+        return std::nullopt;
+    }
+    if (wait_all != 0) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    if (is_negative(timeout) && timeout != kInfinite) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    if (handles_address % 4U != 0) {
+        set_result(kResultMisalignedAddress);
+        return std::nullopt;
+    }
+    const std::uint64_t handles_end =
+        static_cast<std::uint64_t>(handles_address) + 4U * count;
+    if (handles_end > (std::uint64_t{1} << 32U)) {
+        set_result(kResultInvalidAddress);
+        return std::nullopt;
+    }
+
+    std::array<KernelObjectId, max_handles> resolved_objects{};
+    std::array<KernelObjectType, max_handles> resolved_types{};
+    for (std::uint32_t index = 0; index < count; ++index) {
+        std::uint32_t handle_value = 0;
+        if (!memory.read32(handles_address + 4U * index, handle_value)) {
+            set_result(kResultInvalidAddress);
+            return std::nullopt;
+        }
+        const KernelHandle handle{handle_value};
+        KernelObjectId object = 0;
+        KernelObjectType type = KernelObjectType::event;
+        if (!objects_.type_of(handle, type) ||
+            (type != KernelObjectType::event && type != KernelObjectType::thread &&
+             type != KernelObjectType::mutex) ||
+            !objects_.lookup(handle, object)) {
+            set_result(kResultInvalidHandle);
+            return std::nullopt;
+        }
+        resolved_objects[index] = object;
+        resolved_types[index] = type;
+    }
+
+    std::array<KernelObjectId, max_handles> objects{};
+    std::array<std::uint32_t, max_handles> indices{};
+    std::size_t object_count = 0;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const KernelObjectId object = resolved_objects[index];
+        const KernelObjectType type = resolved_types[index];
+        const bool acquired =
+            type == KernelObjectType::mutex
+                ? objects_.try_acquire_mutex(object, threads_[current_].id)
+                : objects_.try_acquire(object);
+        if (acquired) {
+            cpu_.set_register(1, index);
+            set_result(kResultSuccess);
+            return std::nullopt;
+        }
+        bool duplicate = false;
+        for (std::size_t previous = 0; previous < object_count; ++previous) {
+            if (objects[previous] == object) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            objects[object_count] = object;
+            indices[object_count] = index;
+            ++object_count;
+        }
+    }
+    return block_current_many(objects.data(), indices.data(), object_count,
+                              timeout, true);
+}
+
+bool Kernel::handoff_mutex(KernelObjectId object) noexcept {
+    std::optional<std::size_t> selected;
+    if (!find_waiter(object, 0, true, selected)) {
+        return false;
+    }
+    if (!selected) {
+        return true;
+    }
+    if (!objects_.try_acquire_mutex(object, threads_[*selected].id)) {
+        return false;
+    }
+    return wake(*selected, object);
 }
 
 // The thread waits on `object` and, for an arbiter, on `address` within it.
@@ -887,6 +1270,54 @@ Kernel::Stop Kernel::block_current(KernelObjectId object, std::uint64_t timeout,
     thread.waiting_on = object;
     thread.wait_address = address;
     thread.wait_sequence = next_wait_sequence_++;
+    thread.wait_objects[0] = object;
+    thread.wait_indices[0] = 0;
+    thread.wait_object_count = 1;
+    thread.wait_has_index = false;
+    return std::nullopt;
+}
+
+Kernel::Stop Kernel::block_current_many(const KernelObjectId* objects,
+                                        const std::uint32_t* indices,
+                                        std::size_t count,
+                                        std::uint64_t timeout,
+                                        bool returns_index) noexcept {
+    if (count == 0 || count > max_handles) {
+        return RunStatus::kernel_failure;
+    }
+    const bool infinite = timeout == kInfinite;
+    if (is_negative(timeout) && !infinite) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    if (timeout == 0) {
+        if (returns_index) {
+            cpu_.set_register(1, 0xFFFFFFFFU);
+        }
+        set_result(kResultTimeout);
+        return std::nullopt;
+    }
+
+    Thread& thread = threads_[current_];
+    std::uint64_t deadline = 0;
+    SchedulerStatus status = SchedulerStatus::clock_overflow;
+    if (infinite) {
+        status = scheduler_.block(thread.id);
+    } else if (deadline_after(timeout, deadline)) {
+        status = scheduler_.sleep_until(thread.id, deadline);
+    }
+    if (status != SchedulerStatus::success) {
+        return RunStatus::kernel_failure;
+    }
+    thread.waiting_on = objects[0];
+    thread.wait_address = 0;
+    thread.wait_sequence = next_wait_sequence_++;
+    thread.wait_object_count = count;
+    for (std::size_t wait = 0; wait < count; ++wait) {
+        thread.wait_objects[wait] = objects[wait];
+        thread.wait_indices[wait] = indices[wait];
+        objects_.retain(objects[wait]);
+    }
+    thread.wait_has_index = returns_index;
     return std::nullopt;
 }
 

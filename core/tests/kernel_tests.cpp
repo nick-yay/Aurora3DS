@@ -254,6 +254,20 @@ constexpr std::uint32_t kEvent = 0x100;
 constexpr std::uint32_t kHandle = 0x104;
 constexpr std::uint32_t kResults = 0x200;
 
+constexpr std::uint32_t kSrvHandle = 0x300;
+constexpr std::uint32_t kAptHandle = 0x304;
+constexpr std::uint32_t kAptLockHandle = 0x308;
+constexpr std::uint32_t kAptNotificationHandle = 0x30C;
+constexpr std::uint32_t kAptResumeHandle = 0x310;
+constexpr std::uint32_t kIpcCommandBuffer = Kernel::tls_base + 0x80U;
+constexpr std::uint32_t kIpcStaticBufferTable = Kernel::tls_base + 0x180U;
+constexpr std::uint32_t kAptTestResults = 0x500;
+
+constexpr std::uint32_t kConnectToPort = 0x2D;
+constexpr std::uint32_t kSendSyncRequest = 0x32;
+constexpr std::uint32_t kReleaseMutex = 0x14;
+constexpr std::uint32_t kWaitAny = 0x25;
+
 constexpr std::uint32_t kTimeout = 0x09401BFEU;
 constexpr std::uint32_t kInvalidHandle = 0xD8E007F7U;
 constexpr std::uint32_t kInvalidAddress = 0xE0E01BF5U;
@@ -265,6 +279,7 @@ constexpr std::uint32_t kCreateThread = 0x08;
 constexpr std::uint32_t kExitThread = 0x09;
 constexpr std::uint32_t kSleepThread = 0x0A;
 constexpr std::uint32_t kGetThreadPriority = 0x0B;
+constexpr std::uint32_t kCreateMutex = 0x13;
 constexpr std::uint32_t kCreateEvent = 0x17;
 constexpr std::uint32_t kSignalEvent = 0x18;
 constexpr std::uint32_t kClearEvent = 0x19;
@@ -340,6 +355,31 @@ struct Guest {
     }
     std::uint32_t svc(std::uint32_t number) { return emit(0xEF000000U | number); }
     void base() { mov(10, kData); }
+
+    void write_ipc_word(std::uint32_t index, std::uint32_t value) {
+        word(10, kIpcCommandBuffer);
+        word(11, value);
+        str(11, index * 4U);
+    }
+    void send_ipc(std::uint32_t handle_offset) {
+        word(10, kData);
+        ldr(0, handle_offset);
+        svc(kSendSyncRequest);
+    }
+    void save_ipc_word(std::uint32_t index, std::uint32_t data_offset) {
+        word(10, kIpcCommandBuffer);
+        ldr(0, index * 4U);
+        word(10, kData);
+        str(0, data_offset);
+    }
+    void set_static_buffer(std::uint32_t slot, std::uint32_t descriptor,
+                           std::uint32_t pointer) {
+        word(10, kIpcStaticBufferTable);
+        word(11, descriptor);
+        str(11, slot * 8U);
+        word(11, pointer);
+        str(11, slot * 8U + 4U);
+    }
 
     void create(std::uint32_t priority, std::uint32_t entry, std::uint32_t argument = 0) {
         mov(0, priority);
@@ -997,6 +1037,321 @@ void test_address_arbiter() {
           "arbiter argument errors");
 }
 
+void test_srv_and_apt_ipc_startup_commands() {
+    constexpr std::uint32_t app_id = 0x101U;
+    constexpr std::uint32_t port_name = 0x80U;
+    constexpr std::uint32_t result = kAptTestResults;
+    Guest guest;
+    check(guest.memory.map(kData + 0x1000U, 0x1000U, kReadWrite).success,
+          "map space for APT static buffers");
+    check(guest.memory.write8(kData + 0x600U, 0xFFU).success &&
+              guest.memory.write32(kData + 0x604U, 0x10U).success,
+          "seed APT AppletUtility input and output buffers");
+
+    const char srv_name[] = "srv:";
+    for (std::size_t index = 0; index < sizeof(srv_name); ++index) {
+        check(guest.memory.write8(kData + port_name + static_cast<std::uint32_t>(index),
+                                  static_cast<std::uint8_t>(srv_name[index]))
+                  .success,
+              "write SRV port name");
+    }
+    guest.word(0, kData + kSrvHandle);
+    guest.word(1, kData + port_name);
+    guest.svc(kConnectToPort);
+    guest.copy(2, 1);  // The libctru wrapper stores the returned handle from r1.
+    guest.word(10, kData);
+    guest.str(0, result);
+    guest.str(2, kSrvHandle);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(1, 0, 2));  // srv:RegisterClient
+    guest.write_ipc_word(1, 0x20U);  // IPC_Desc_CurProcessId
+    guest.write_ipc_word(2, 0U);
+    guest.send_ipc(kSrvHandle);
+    guest.save_ipc_word(0, result + 4U);
+    guest.save_ipc_word(1, result + 8U);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(5, 4, 0));  // srv:GetServiceHandle
+    guest.write_ipc_word(1, 0x3A545041U);  // "APT:"
+    guest.write_ipc_word(2, 0x55U);        // "U"
+    guest.write_ipc_word(3, 5U);
+    guest.write_ipc_word(4, 0U);
+    guest.send_ipc(kSrvHandle);
+    guest.save_ipc_word(0, result + 0x0CU);
+    guest.save_ipc_word(1, result + 0x10U);
+    guest.save_ipc_word(2, result + 0x14U);
+    guest.save_ipc_word(3, result + 0x18U);
+    guest.save_ipc_word(3, kAptHandle);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(1, 1, 0));  // APT:GetLockHandle
+    guest.write_ipc_word(1, 0U);
+    guest.send_ipc(kAptHandle);
+    guest.save_ipc_word(0, result + 0x1CU);
+    guest.save_ipc_word(1, result + 0x20U);
+    guest.save_ipc_word(2, result + 0x24U);
+    guest.save_ipc_word(3, result + 0x28U);
+    guest.save_ipc_word(4, result + 0x2CU);
+    guest.save_ipc_word(5, result + 0x30U);
+    guest.save_ipc_word(5, kAptLockHandle);
+
+    guest.word(10, kData);
+    guest.ldr(0, kAptLockHandle);
+    guest.mov(2, 0U);
+    guest.mov(3, 0U);
+    guest.svc(kWait);  // aptSendCommand waits on this mutex.
+    guest.word(10, kData);
+    guest.str(0, result + 0x34U);
+    guest.word(10, kData);
+    guest.ldr(0, kAptLockHandle);
+    guest.svc(kReleaseMutex);
+    guest.word(10, kData);
+    guest.str(0, result + 0x38U);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(2, 2, 0));  // APT:Initialize
+    guest.write_ipc_word(1, app_id);
+    guest.write_ipc_word(2, 0U);  // APTPOS_APP, no special attribute flags
+    guest.send_ipc(kAptHandle);
+    guest.save_ipc_word(0, result + 0x3CU);
+    guest.save_ipc_word(1, result + 0x40U);
+    guest.save_ipc_word(2, result + 0x44U);
+    guest.save_ipc_word(3, result + 0x48U);
+    guest.save_ipc_word(4, result + 0x4CU);
+    guest.save_ipc_word(3, kAptNotificationHandle);
+    guest.save_ipc_word(4, kAptResumeHandle);
+
+    guest.word(10, kData);
+    guest.ldr(0, kAptNotificationHandle);
+    guest.mov(2, 0U);
+    guest.mov(3, 0U);
+    guest.svc(kWait);
+    guest.word(10, kData);
+    guest.str(0, result + 0x50U);
+    guest.word(10, kData);
+    guest.ldr(0, kAptResumeHandle);
+    guest.mov(2, 0U);
+    guest.mov(3, 0U);
+    guest.svc(kWait);
+    guest.word(10, kData);
+    guest.str(0, result + 0x54U);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(3, 1, 0));  // APT:Enable
+    guest.write_ipc_word(1, 0U);
+    guest.send_ipc(kAptHandle);
+    guest.save_ipc_word(1, result + 0x58U);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(0x43, 1, 0));  // APT:NotifyToWait
+    guest.write_ipc_word(1, app_id);
+    guest.send_ipc(kAptHandle);
+    guest.save_ipc_word(1, result + 0x5CU);
+
+    guest.set_static_buffer(0, (0x1000U << 14U) | 2U, kData + 0x700U);
+    guest.write_ipc_word(0, aurora::make_ipc_header(0x0E, 2, 0));  // APT:GlanceParameter
+    guest.write_ipc_word(1, app_id);
+    guest.write_ipc_word(2, 0x1000U);
+    guest.send_ipc(kAptHandle);
+    for (std::uint32_t index = 0; index < 9U; ++index) {
+        guest.save_ipc_word(index, result + 0x60U + index * 4U);
+    }
+
+    guest.set_static_buffer(0, (0x1000U << 14U) | 2U, kData + 0x700U);
+    guest.write_ipc_word(0, aurora::make_ipc_header(0x0D, 2, 0));  // APT:ReceiveParameter
+    guest.write_ipc_word(1, app_id);
+    guest.write_ipc_word(2, 0x1000U);
+    guest.send_ipc(kAptHandle);
+    for (std::uint32_t index = 0; index < 9U; ++index) {
+        guest.save_ipc_word(index, result + 0x84U + index * 4U);
+    }
+
+    guest.set_static_buffer(0, (1U << 14U) | 2U, kData + 0x600U);
+    guest.write_ipc_word(0, aurora::make_ipc_header(0x4B, 3, 2));  // APT:AppletUtility
+    guest.write_ipc_word(1, 4U);   // SleepIfShellClosed
+    guest.write_ipc_word(2, 1U);
+    guest.write_ipc_word(3, 1U);
+    guest.write_ipc_word(4, (1U << 14U) | (1U << 10U) | 2U);
+    guest.write_ipc_word(5, kData + 0x600U);
+    guest.send_ipc(kAptHandle);
+    guest.save_ipc_word(0, result + 0xA8U);
+    guest.save_ipc_word(1, result + 0xACU);
+    guest.save_ipc_word(2, result + 0xB0U);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(0x4B, 3, 2));
+    guest.write_ipc_word(1, 7U);   // UnlockTransition
+    guest.write_ipc_word(2, 4U);
+    guest.write_ipc_word(3, 1U);
+    guest.write_ipc_word(4, (4U << 14U) | (1U << 10U) | 2U);
+    guest.write_ipc_word(5, kData + 0x604U);
+    guest.send_ipc(kAptHandle);
+    guest.save_ipc_word(0, result + 0xB4U);
+    guest.save_ipc_word(1, result + 0xB8U);
+    guest.save_ipc_word(2, result + 0xBCU);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(0x22, 1, 0));  // PrepareToCloseApplication
+    guest.write_ipc_word(1, 1U);
+    guest.send_ipc(kAptHandle);
+    guest.save_ipc_word(1, result + 0xC0U);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(0x27, 1, 4));  // CloseApplication
+    guest.write_ipc_word(1, 0U);
+    guest.write_ipc_word(2, 0U);  // IPC_Desc_SharedHandles(1)
+    guest.write_ipc_word(3, 0U);
+    guest.write_ipc_word(4, 2U);  // IPC_Desc_StaticBuffer(0, 0)
+    guest.write_ipc_word(5, 0U);
+    guest.send_ipc(kAptHandle);
+    guest.save_ipc_word(1, result + 0xC4U);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(4, 1, 0));  // APT:Finalize
+    guest.write_ipc_word(1, app_id);
+    guest.send_ipc(kAptHandle);
+    guest.save_ipc_word(1, result + 0xC8U);
+    guest.svc(kExitProcess);
+
+    check(guest.run().status == RunStatus::process_exited,
+          "SRV and APT command sequence completes through guest IPC");
+    check(guest.data(result) == 0 && guest.data(kSrvHandle) != 0,
+          "ConnectToPort returns a live SRV session");
+    check(guest.data(result + 4U) == aurora::make_ipc_header(1, 1, 0) &&
+              guest.data(result + 8U) == 0,
+          "srv:RegisterClient returns a successful reply");
+    check(guest.data(result + 0x0CU) == aurora::make_ipc_header(5, 1, 2) &&
+              guest.data(result + 0x10U) == 0 && guest.data(result + 0x14U) == 0x10U &&
+              guest.data(result + 0x18U) == guest.data(kAptHandle) &&
+              guest.data(kAptHandle) != 0 && guest.data(kAptHandle) != guest.data(kSrvHandle),
+          "srv:GetServiceHandle returns an APT session with a move-handle descriptor");
+    check(guest.data(result + 0x1CU) == aurora::make_ipc_header(1, 3, 2) &&
+              guest.data(result + 0x20U) == 0 && guest.data(result + 0x2CU) == 0 &&
+              guest.data(result + 0x30U) == guest.data(kAptLockHandle) &&
+              guest.data(kAptLockHandle) != 0,
+          "APT:GetLockHandle returns its shared mutex handle");
+    check(guest.data(result + 0x34U) == 0 && guest.data(result + 0x38U) == 0,
+          "APT lock handle works with WaitSynchronization and ReleaseMutex");
+    check(guest.data(result + 0x3CU) == aurora::make_ipc_header(2, 1, 3) &&
+              guest.data(result + 0x40U) == 0 &&
+              guest.data(result + 0x44U) == 0x04000000U &&
+              guest.data(result + 0x48U) == guest.data(kAptNotificationHandle) &&
+              guest.data(result + 0x4CU) == guest.data(kAptResumeHandle) &&
+              guest.data(kAptNotificationHandle) != 0 &&
+              guest.data(kAptResumeHandle) != 0 &&
+              guest.data(kAptNotificationHandle) != guest.data(kAptResumeHandle),
+          "APT:Initialize returns the descriptor and two distinct event handles");
+    check(guest.data(result + 0x50U) == kTimeout && guest.data(result + 0x54U) == 0,
+          "APT notification starts unsignaled and resume starts signaled");
+    check(guest.data(result + 0x58U) == 0 && guest.data(result + 0x5CU) == 0,
+          "APT:Enable and NotifyToWait return success");
+    check(guest.data(result + 0x60U) == aurora::make_ipc_header(0x0E, 4, 4) &&
+              guest.data(result + 0x64U) == 0 && guest.data(result + 0x68U) == 0 &&
+              guest.data(result + 0x6CU) == 1U && guest.data(result + 0x70U) == 0 &&
+              guest.data(result + 0x74U) == 0 && guest.data(result + 0x78U) == 0 &&
+              guest.data(result + 0x7CU) == 2U && guest.data(result + 0x80U) == 0,
+          "APT:GlanceParameter exposes the pending startup WAKEUP without consuming it");
+    check(guest.data(result + 0x84U) == aurora::make_ipc_header(0x0D, 4, 4) &&
+              guest.data(result + 0x88U) == 0 && guest.data(result + 0x8CU) == 0 &&
+              guest.data(result + 0x90U) == 1U && guest.data(result + 0x94U) == 0 &&
+              guest.data(result + 0x98U) == 0x10U && guest.data(result + 0x9CU) == 0 &&
+              guest.data(result + 0xA0U) == 2U && guest.data(result + 0xA4U) == 0,
+          "APT:ReceiveParameter provides the startup WAKEUP and an empty static buffer");
+    check(guest.data(result + 0xA8U) == aurora::make_ipc_header(0x4B, 2, 0) &&
+              guest.data(result + 0xACU) == 0 && guest.data(result + 0xB0U) == 0 &&
+              guest.data(result + 0xB4U) == aurora::make_ipc_header(0x4B, 2, 0) &&
+              guest.data(result + 0xB8U) == 0 && guest.data(result + 0xBCU) == 0,
+          "APT startup AppletUtility static-buffer descriptors are accepted");
+    std::uint8_t applet_utility_output = 0xFFU;
+    check(guest.memory.read8(kData + 0x600U, applet_utility_output).success &&
+              applet_utility_output == 0 && guest.data(result + 0xC0U) == 0 &&
+              guest.data(result + 0xC4U) == 0 && guest.data(result + 0xC8U) == 0,
+          "APT prepare-close, zero-data close, and finalize return success");
+}
+
+void test_wait_synchronization_n_wait_any() {
+    constexpr std::uint32_t handles = 0x340U;
+    Guest guest;
+    guest.event(0U);
+    guest.mov(1, 0U);
+    guest.svc(kCreateEvent);
+    guest.str(1, kEvent + 4U);
+    guest.ldr(0, kEvent);
+    guest.str(0, handles);
+    guest.ldr(0, kEvent + 4U);
+    guest.str(0, handles + 4U);
+    guest.ldr(0, kEvent + 4U);
+    guest.svc(kSignalEvent);
+
+    guest.mov(0, 0U);  // Timeout low.
+    guest.word(1, kData + handles);
+    guest.mov(2, 2U);
+    guest.mov(3, 0U);  // wait-any
+    guest.mov(4, 0U);
+    guest.svc(kWaitAny);
+    guest.copy(0, 1);  // The raw SVC returns the selected index in r1.
+    guest.word(10, kData);
+    guest.str(0, kResults);
+    guest.svc(kExitProcess);
+
+    check(guest.run().status == RunStatus::process_exited,
+          "WaitSynchronizationN accepts a signaled handle in a guest handle array");
+    check(guest.data(kResults) == 1U,
+          "WaitSynchronizationN returns the original index of the signaled handle");
+
+    Guest blocked;
+    blocked.base();
+    blocked.event(0U);
+    blocked.mov(1, 0U);
+    blocked.svc(kCreateEvent);
+    blocked.str(1, kEvent + 4U);
+    blocked.ldr(0, kEvent);
+    blocked.str(0, handles);
+    blocked.ldr(0, kEvent + 4U);
+    blocked.str(0, handles + 4U);
+    blocked.create(0x3FU, kThreadA);
+    blocked.mov(0, 0xFFFFFFFFU);
+    blocked.word(1, kData + handles);
+    blocked.mov(2, 2U);
+    blocked.mov(3, 0U);
+    blocked.mov(4, 0xFFFFFFFFU);
+    blocked.svc(kWaitAny);
+    blocked.copy(0, 1);
+    blocked.str(0, kResults);
+    blocked.svc(kExitProcess);
+    blocked.at(kThreadA);
+    blocked.base();
+    blocked.ldr(0, kEvent + 4U);
+    blocked.svc(kSignalEvent);
+    blocked.svc(kExitThread);
+
+    check(blocked.run().status == RunStatus::process_exited &&
+              blocked.data(kResults) == 1U,
+          "WaitSynchronizationN wakes on the highest-priority signaled waiter");
+}
+
+void test_mutex_handoff_to_waiting_thread() {
+    Guest guest;
+    guest.base();
+    guest.mov(1, 1U);  // CreateMutex(initially_locked = true).
+    guest.svc(kCreateMutex);
+    guest.str(1, kHandle);
+    guest.create(0x20U, kThreadA);
+    guest.ldr(0, kHandle);
+    guest.svc(kReleaseMutex);
+    guest.str(0, kResults + 4U);
+    guest.svc(kExitProcess);
+
+    guest.at(kThreadA);
+    guest.base();
+    guest.ldr(0, kHandle);
+    guest.mvn(2, 0U);
+    guest.mvn(3, 0U);
+    guest.svc(kWait);
+    guest.str(0, kResults);
+    guest.ldr(0, kHandle);
+    guest.svc(kReleaseMutex);
+    guest.str(0, kResults + 8U);
+    guest.svc(kExitThread);
+
+    check(guest.run().status == RunStatus::process_exited,
+          "a thread blocks on an initially locked mutex and is handed ownership");
+    check(guest.data(kResults) == 0 && guest.data(kResults + 4U) == 0 &&
+              guest.data(kResults + 8U) == 0,
+          "mutex wait, owner release, and waiter release all succeed");
+}
+
 void test_budget_splitting() {
     Guest whole;
     Guest split;
@@ -1075,6 +1430,9 @@ int main() {
     test_thread_priority_query();
     test_resource_limits();
     test_address_arbiter();
+    test_srv_and_apt_ipc_startup_commands();
+    test_wait_synchronization_n_wait_any();
+    test_mutex_handoff_to_waiting_thread();
     test_budget_splitting();
     test_scheduler_priority_and_yield_order();
     test_scheduler_block_and_wake();

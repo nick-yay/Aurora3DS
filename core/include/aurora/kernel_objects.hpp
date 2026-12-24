@@ -25,6 +25,7 @@ enum class KernelObjectType : std::uint8_t {
     address_arbiter = 3,
     resource_limit = 4,
     ipc_session = 5,
+    mutex = 6,
 };
 
 enum class KernelObjectStatus : std::uint8_t {
@@ -32,6 +33,7 @@ enum class KernelObjectStatus : std::uint8_t {
     invalid_handle,
     wrong_type,
     capacity_exceeded,
+    invalid_owner,
 };
 
 struct KernelObjectResult {
@@ -69,6 +71,10 @@ public:
     // The new event is referenced only by the returned handle.
     KernelObjectResult create_event(bool manual_reset, bool initially_signaled,
                                     KernelHandle& out) noexcept;
+    // The creator becomes the owner only when the new mutex starts locked.
+    // Owner zero is reserved for an unlocked mutex.
+    KernelObjectResult create_mutex(bool initially_locked, std::uint64_t owner,
+                                    KernelHandle& out) noexcept;
     // For objects without state of their own; referenced only by the handle.
     KernelObjectResult create_stateless(KernelObjectType type,
                                         KernelHandle& out) noexcept;
@@ -80,6 +86,17 @@ public:
 
     KernelObjectResult signal_event(KernelHandle handle) noexcept;
     KernelObjectResult reset_event(KernelHandle handle) noexcept;
+
+    // Mutex ownership is recursive. Acquiring an unlocked mutex takes an
+    // internal object reference; the final release gives it back.
+    bool try_acquire_mutex(KernelObjectId id, std::uint64_t owner) noexcept;
+    KernelObjectResult release_mutex(KernelObjectId id, std::uint64_t owner,
+                                     bool& became_unlocked) noexcept;
+    // Used when a thread exits while owning a mutex. Clears its full recursive
+    // lock count and releases the mutex's internal reference.
+    KernelObjectResult abandon_mutex(KernelObjectId id, std::uint64_t owner) noexcept;
+    bool mutex_owned_by(KernelObjectId id, std::uint64_t owner) const noexcept;
+    std::size_t object_capacity() const noexcept;
 
     // A signaled auto-reset event is consumed by this call. A manual-reset
     // event stays signaled until reset_event or close. This is a poll; a
@@ -110,6 +127,8 @@ private:
         KernelObjectType type = KernelObjectType::event;
         bool manual_reset = false;
         bool signaled = false;
+        std::uint64_t mutex_owner = 0;
+        std::uint32_t mutex_lock_count = 0;
     };
 
     struct HandleSlot {
