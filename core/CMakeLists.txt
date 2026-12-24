@@ -4,6 +4,7 @@ project(aurora_core LANGUAGES CXX)
 add_library(aurora_core STATIC
     src/core.cpp
     src/fs_archive.cpp
+    src/romfs.cpp
     src/hid.cpp
     src/program.cpp
     src/address_space.cpp
@@ -50,6 +51,9 @@ if(AURORA_BUILD_TESTS)
     add_executable(aurora_fs_archive_tests tests/fs_archive_tests.cpp)
     target_link_libraries(aurora_fs_archive_tests PRIVATE aurora_core)
     add_test(NAME aurora_fs_archive_tests COMMAND aurora_fs_archive_tests)
+    add_executable(aurora_romfs_tests tests/romfs_tests.cpp)
+    target_link_libraries(aurora_romfs_tests PRIVATE aurora_core)
+    add_test(NAME aurora_romfs_tests COMMAND aurora_romfs_tests)
     add_executable(aurora_hid_tests tests/hid_tests.cpp)
     target_link_libraries(aurora_hid_tests PRIVATE aurora_core)
     add_test(NAME aurora_hid_tests COMMAND aurora_hid_tests)
