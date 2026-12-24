@@ -688,6 +688,18 @@ void test_libctru_program() {
                   << whole.last.address << " (0x" << whole.last.instruction << ") after "
                   << std::dec << whole.steps << " steps\n" << session.debug_output();
     }
+    if (session.state() != aurora::SessionState::exited) {
+        // Temporary diagnostics for this fixture build.
+        for (std::uint32_t address : {0x0011395CU, 0x00114DA4U, 0x00114D40U,
+                                      aurora::Kernel::tls_base + 0x80U,
+                                      aurora::Kernel::tls_base + 0x84U}) {
+            std::uint32_t value = 0;
+            if (session.memory()->read32(address, value)) {
+                std::cerr << "fixture 0x" << std::hex << address << " = 0x" << value << '\n';
+            }
+        }
+        std::cerr << std::dec;
+    }
     check(session.debug_output() == expected, "libctru program messages");
     check(session.state() == aurora::SessionState::exited, "libctru program exits cleanly");
     check(session.memory()->mapped_bytes() == loaded.memory_size,

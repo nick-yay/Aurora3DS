@@ -523,15 +523,10 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
         return failure(ProgramLoadStatus::allocation_failed,
                        "could not initialize the shared configuration page");
     }
-    HidSharedMemory initial_hid;
-    initial_hid.reset();
-    const auto& hid_image = initial_hid.image();
-    for (std::size_t i = 0; i < hid_image.size(); ++i) {
-        if (!candidate.memory.write8(Session::hid_shared_memory_base +
-                                         static_cast<std::uint32_t>(i), hid_image[i])) {
-            return failure(ProgramLoadStatus::allocation_failed,
-                           "could not initialize HID shared memory");
-        }
+    if (!candidate.memory.protect(hid_shared_memory_base, AddressSpace::page_size,
+                                  Permission::read)) {
+        return failure(ProgramLoadStatus::allocation_failed,
+                       "could not initialize HID shared memory");
     }
 
     std::unique_ptr<Kernel> kernel;
@@ -567,11 +562,9 @@ bool Session::reset_program() noexcept {
     }
     hid_.reset();
     const auto& hid_image = hid_.image();
-    for (std::size_t i = 0; i < hid_image.size(); ++i) {
-        if (!program_.memory.write8(hid_shared_memory_base +
-                                        static_cast<std::uint32_t>(i), hid_image[i])) {
-            return false;
-        }
+    if (!program_.memory.update_region(hid_shared_memory_base,
+                                      hid_image.data(), hid_image.size())) {
+        return false;
     }
     last_result_.reset();
     return true;
@@ -614,11 +607,9 @@ bool Session::update_hid(const HidInput& input, std::uint64_t tick) noexcept {
     if (!kernel_) return false;
     hid_.sample(input, tick);
     const auto& image = hid_.image();
-    for (std::size_t i = 0; i < image.size(); ++i) {
-        if (!program_.memory.write8(hid_shared_memory_base +
-                                        static_cast<std::uint32_t>(i), image[i])) {
-            return false;
-        }
+    if (!program_.memory.update_region(hid_shared_memory_base,
+                                      image.data(), image.size())) {
+        return false;
     }
     return kernel_->publish_hid(program_.memory, image);
 }

@@ -1368,7 +1368,7 @@ void test_hid_service_maps_memory_and_signals_events() {
     guest.word(10, kData);
     guest.ldr(0, result + 0x20U);
     guest.word(1, map_address);
-    guest.mov(2, 4U);
+    guest.mov(2, 3U);  // Writable view is disallowed.
     guest.mov(3, 3U);
     guest.svc(0x1FU);
     guest.word(10, kData);
@@ -1377,8 +1377,8 @@ void test_hid_service_maps_memory_and_signals_events() {
     guest.word(10, kData);
     guest.ldr(0, result + 0x20U);
     guest.word(1, map_address);
-    guest.mov(2, 3U);
-    guest.mov(3, 3U);
+    guest.mov(2, 1U);
+    guest.word(3, 0x10000000U);
     guest.svc(0x1FU);  // MapMemoryBlock
     guest.word(10, kData);
     guest.str(0, result + 0x44U);
@@ -1386,10 +1386,10 @@ void test_hid_service_maps_memory_and_signals_events() {
     const std::uint32_t loop = guest.cursor;
     guest.branch(loop);
     const std::uint32_t wait_code = guest.cursor;
-    guest.wait(0, result + pad0_handle_offset);
+    guest.wait(-1, result + pad0_handle_offset);
     guest.word(10, kData);
     guest.str(0, wait0_result_offset);
-    guest.wait(0, result + pad1_handle_offset);
+    guest.wait(-1, result + pad1_handle_offset);
     guest.word(10, kData);
     guest.str(0, wait1_result_offset);
     guest.word(10, map_address + 0x28U);
@@ -1411,6 +1411,12 @@ void test_hid_service_maps_memory_and_signals_events() {
     guest.at(loop);
     guest.branch(wait_code);
     const RunResult waiting = guest.run(100000);
+    if (waiting.status != RunStatus::waiting_for_input) {
+        std::cerr << "HID wait status=" << static_cast<int>(waiting.status)
+                  << " address=0x" << std::hex << waiting.address
+                  << " instruction=0x" << waiting.instruction << std::dec
+                  << " steps=" << waiting.steps_executed << '\n';
+    }
     check(waiting.status == RunStatus::waiting_for_input,
           "guest HID event wait suspends for new input");
     const std::uint32_t suspended_pc = guest.kernel.visible_state().program_counter;
@@ -1439,6 +1445,7 @@ void test_hid_service_maps_memory_and_signals_events() {
     std::uint32_t initial_hid_word = 1U;
     check(guest.memory.read32(map_address, initial_hid_word).success && initial_hid_word == 0,
           "mapped HID shared memory is readable by the guest");
+    check(!guest.memory.write32(map_address, 1U), "guest cannot write into the HID map");
 
     aurora::HidSharedMemory hid;
     aurora::HidInput input{};

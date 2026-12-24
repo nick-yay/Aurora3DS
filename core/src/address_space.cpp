@@ -143,6 +143,17 @@ MemoryRegionInfo AddressSpace::query(std::uint32_t address) const noexcept {
             Permission::none, false};
 }
 
+bool AddressSpace::update_region(std::uint32_t base, const std::uint8_t* bytes,
+                                 std::size_t size) noexcept {
+    const auto region = regions_.find(base);
+    if (region == regions_.end() || size > region->second.size ||
+        (size != 0 && bytes == nullptr)) {
+        return false;
+    }
+    if (size != 0) std::copy_n(bytes, size, region->second.bytes.begin());
+    return true;
+}
+
 AddressSpaceStatus AddressSpace::unmap(std::uint32_t base, std::uint64_t size) noexcept {
     const AddressSpaceStatus shape =
         validate_region_request(base, size, AddressSpaceAccessKind::unmap);

@@ -112,6 +112,10 @@ public:
                                  std::uint64_t& region_size) const noexcept;
     // Returns the region or maximal unmapped gap containing address.
     MemoryRegionInfo query(std::uint32_t address) const noexcept;
+    // Host updates to an existing region start at its exact base. Guest
+    // permissions are unaffected; an oversized update leaves data unchanged.
+    bool update_region(std::uint32_t base, const std::uint8_t* bytes,
+                       std::size_t size) noexcept;
     AddressSpaceStatus unmap(std::uint32_t base, std::uint64_t size) noexcept;
     AddressSpaceStatus protect(std::uint32_t base, std::uint64_t size,
                                Permission permissions) noexcept;

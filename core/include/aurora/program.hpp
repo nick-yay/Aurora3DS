@@ -102,12 +102,15 @@ public:
     bool resume() noexcept;
     // Stop does the same without running.
     bool stop() noexcept;
-    // Publishes a PAD/touch snapshot to the guest HID shared-memory page.
+    // Publishes a PAD/touch snapshot to the guest HID page, refreshes mapped
+    // HID memory blocks, and signals the PAD events. Clients should use a
+    // nonzero tick for the first sample because libctru ignores equal initial
+    // section timestamps.
     bool update_hid(const HidInput& input, std::uint64_t tick) noexcept;
 
-    // Returns no result unless the session was running. A budget-exhausted
-    // result leaves it running, a guest exit moves it to exited, and any other
-    // status moves it to faulted.
+    // Returns no result unless the session was running. Budget exhaustion and
+    // waiting for HID input leave it running. A guest exit moves it to exited,
+    // and other terminal statuses move it to faulted.
     std::optional<RunResult> run_for(std::size_t max_instructions) noexcept;
 
     SessionState state() const noexcept;

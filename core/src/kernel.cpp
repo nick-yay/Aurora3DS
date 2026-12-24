@@ -690,7 +690,7 @@ Kernel::Stop Kernel::map_memory_block(AddressSpace& memory) noexcept {
         set_result(kResultInvalidHandle);
         return std::nullopt;
     }
-    if (own_permissions > 3U ||
+    if (own_permissions != static_cast<std::uint32_t>(Permission::read) ||
         (other_permissions > 3U && other_permissions != 0x10000000U)) {
         set_result(kResultInvalidPermissions);
         return std::nullopt;
@@ -710,9 +710,8 @@ Kernel::Stop Kernel::map_memory_block(AddressSpace& memory) noexcept {
         set_result(kResultOutOfMemory);
         return std::nullopt;
     }
-    const Permission permissions = static_cast<Permission>(own_permissions);
     const AddressSpaceStatus mapped = memory.map(address, kHidSharedMemorySize,
-                                                  permissions);
+                                                  Permission::read);
     if (!mapped) {
         set_result(mapped.error.reason == AddressSpaceErrorReason::allocation_failure
                        ? kResultOutOfMemory
@@ -720,20 +719,12 @@ Kernel::Stop Kernel::map_memory_block(AddressSpace& memory) noexcept {
         return std::nullopt;
     }
 
-    const Permission writable = Permission::read | Permission::write;
-    bool copied = static_cast<bool>(
-        memory.protect(address, kHidSharedMemorySize, writable));
-    for (std::size_t offset = 0; copied && offset < hid_image_.size(); ++offset) {
-        copied = static_cast<bool>(
-            memory.write8(address + static_cast<std::uint32_t>(offset),
-                          hid_image_[offset]));
-    }
-    if (!copied || !memory.protect(address, kHidSharedMemorySize, permissions)) {
+    if (!memory.update_region(address, hid_image_.data(), hid_image_.size())) {
         memory.unmap(address, kHidSharedMemorySize);
         set_result(kResultInvalidAddress);
         return std::nullopt;
     }
-    hid_mappings_[free_mapping] = {address, permissions, true};
+    hid_mappings_[free_mapping] = {address, true};
     set_result(kResultSuccess);
     return std::nullopt;
 }
@@ -764,20 +755,10 @@ Kernel::Stop Kernel::unmap_memory_block(AddressSpace& memory) noexcept {
 bool Kernel::publish_hid(AddressSpace& memory,
                          const HidSharedMemory::Image& image) noexcept {
     hid_image_ = image;
-    for (HidMapping& mapping : hid_mappings_) {
-        if (!mapping.active) continue;
-        const Permission writable = Permission::read | Permission::write;
-        if (!memory.protect(mapping.base, kHidSharedMemorySize, writable)) return false;
-        bool copied = true;
-        for (std::size_t offset = 0; offset < image.size(); ++offset) {
-            if (!memory.write8(mapping.base + static_cast<std::uint32_t>(offset),
-                               image[offset])) {
-                copied = false;
-                break;
-            }
+    for (const HidMapping& mapping : hid_mappings_) {
+        if (mapping.active && !memory.update_region(mapping.base, image.data(), image.size())) {
+            return false;
         }
-        if (!memory.protect(mapping.base, kHidSharedMemorySize, mapping.permissions) ||
-            !copied) return false;
     }
     for (std::size_t index = 0; index < 2U; ++index) {
         if (hid_event_objects_[index] != 0 && !signal(hid_event_objects_[index])) {

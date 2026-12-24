@@ -96,7 +96,6 @@ private:
 
     struct HidMapping {
         std::uint32_t base = 0;
-        Permission permissions = Permission::none;
         bool active = false;
     };
 
