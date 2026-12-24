@@ -971,7 +971,7 @@ void test_resource_limits() {
     guest.str(0, kResults + 24);
     guest.svc(kExitProcess);
     check(guest.run().status == RunStatus::process_exited, "resource limit run");
-    check(guest.data(kResults) == AddressSpace::max_mapped_bytes &&
+    check(guest.data(kResults) == Kernel::max_guest_commit_bytes &&
               guest.data(kResults + 4) == 0 &&
               guest.data(kResults + 8) == guest.memory.mapped_bytes(),
           "committed memory and its limit");

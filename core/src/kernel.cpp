@@ -713,7 +713,9 @@ Kernel::Stop Kernel::map_memory_block(AddressSpace& memory) noexcept {
     const AddressSpaceStatus mapped = memory.map(address, kHidSharedMemorySize,
                                                   Permission::read);
     if (!mapped) {
-        set_result(mapped.error.reason == AddressSpaceErrorReason::allocation_failure
+        const auto reason = mapped.error.reason;
+        set_result(reason == AddressSpaceErrorReason::allocation_failure ||
+                           reason == AddressSpaceErrorReason::capacity_exceeded
                        ? kResultOutOfMemory
                        : kResultInvalidAddress);
         return std::nullopt;
@@ -959,6 +961,15 @@ Kernel::Stop Kernel::dispatch_apt(AddressSpace& memory,
     }
 }
 
+// HID views are copies of one service page and have their own reserved
+// backing. They do not consume the process commit limit reported to libctru.
+std::uint64_t Kernel::committed_bytes(const AddressSpace& memory) const noexcept {
+    const auto mappings = std::count_if(
+        hid_mappings_.begin(), hid_mappings_.end(),
+        [](const HidMapping& mapping) { return mapping.active; });
+    return memory.mapped_bytes() - mappings * AddressSpace::page_size;
+}
+
 // Only whole-region FREE, ALLOC, and linear ALLOC. Requests whose hardware
 // result is not confirmed stop the process instead of guessing a code.
 Kernel::Stop Kernel::control_memory(AddressSpace& memory) noexcept {
@@ -1019,6 +1030,10 @@ Kernel::Stop Kernel::control_memory(AddressSpace& memory) noexcept {
             set_result(kResultOutOfMemory);
             return std::nullopt;
         }
+    }
+    if (committed_bytes(memory) + size > max_guest_commit_bytes) {
+        set_result(kResultOutOfMemory);
+        return std::nullopt;
     }
     // Guest permission bits match Permission: 1 reads and 2 writes.
     if (!memory.map(base, size, static_cast<Permission>(permissions))) {
@@ -1310,7 +1325,7 @@ Kernel::Stop Kernel::get_resource_limit_values(AddressSpace& memory,
         return RunStatus::memory_fault;
     }
     const auto value = static_cast<std::uint32_t>(
-        current ? memory.mapped_bytes() : AddressSpace::max_mapped_bytes);
+        current ? committed_bytes(memory) : max_guest_commit_bytes);
     for (std::uint32_t index = 0; index < count; ++index) {
         memory.write32(values + 8U * index, value);
         memory.write32(values + 8U * index + 4U, 0);

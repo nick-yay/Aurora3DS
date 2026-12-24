@@ -32,6 +32,9 @@ public:
     static constexpr std::size_t max_handles = 256;
     static constexpr std::size_t max_debug_bytes = 4096;
     static constexpr std::size_t max_heaps = 64;
+    static constexpr std::size_t max_hid_mappings = 8;
+    static constexpr std::uint64_t max_guest_commit_bytes =
+        AddressSpace::max_mapped_bytes - max_hid_mappings * AddressSpace::page_size;
     // One block per thread slot, writable by the guest.
     static constexpr std::uint32_t tls_base = 0x1FF82000;
     static constexpr std::uint32_t tls_block_bytes = 0x200;
@@ -114,6 +117,7 @@ private:
     Stop query_memory(const AddressSpace& memory) noexcept;
     Stop map_memory_block(AddressSpace& memory) noexcept;
     Stop unmap_memory_block(AddressSpace& memory) noexcept;
+    std::uint64_t committed_bytes(const AddressSpace& memory) const noexcept;
     Stop control_memory(AddressSpace& memory) noexcept;
     Stop create_thread(AddressSpace& memory) noexcept;
     Stop exit_thread() noexcept;
@@ -166,7 +170,7 @@ private:
     bool apt_wakeup_pending_ = false;
     KernelObjectId hid_memory_object_ = 0;
     std::array<KernelObjectId, 5> hid_event_objects_{};
-    std::array<HidMapping, 8> hid_mappings_{};
+    std::array<HidMapping, max_hid_mappings> hid_mappings_{};
     HidSharedMemory::Image hid_image_{};
     std::string debug_output_;
     std::size_t current_ = 0;
