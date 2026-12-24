@@ -3,7 +3,8 @@
  *
  * libctru's crt0, heaps, TLS, locks and threads run as shipped. The scoped
  * __appInit/__appExit call libctru's SRV, APT and HID lifecycle APIs. The
- * fixture polls buttons and touch once. FS startup remains out of scope.
+ * fixture polls buttons and touch once, then opens and reads a synthetic
+ * read-only RomFS file through libctru FSUSER and FSFILE calls.
  *
  * Built by .github/workflows/fixtures.yml. Any unexpected result ends in
  * svcBreak; success ends in a normal exit from main.
@@ -21,6 +22,7 @@
 static Result srv_init_result;
 static Result apt_init_result;
 static Result hid_init_result;
+static Result fs_init_result;
 
 /* This fixture polls HID directly and does not need IRRST/New 3DS support. */
 bool hidShouldUseIrrst(void) { return false; }
@@ -29,9 +31,11 @@ void __appInit(void) {
     srv_init_result = srvInit();
     apt_init_result = R_SUCCEEDED(srv_init_result) ? aptInit() : srv_init_result;
     hid_init_result = R_SUCCEEDED(apt_init_result) ? hidInit() : apt_init_result;
+    fs_init_result = R_SUCCEEDED(hid_init_result) ? fsInit() : hid_init_result;
 }
 
 void __appExit(void) {
+    if (R_SUCCEEDED(fs_init_result)) fsExit();
     if (R_SUCCEEDED(hid_init_result)) hidExit();
     if (R_SUCCEEDED(apt_init_result)) aptExit();
     if (R_SUCCEEDED(srv_init_result)) srvExit();
@@ -88,6 +92,24 @@ int main(int argc, char **argv) {
     require(touch.px == 0 && touch.py == 0);
     require(circle.dx == 0 && circle.dy == 0);
     say("ctru: hid scan ok");
+    require(R_SUCCEEDED(fs_init_result));
+    say("ctru: fs init ok");
+    FS_Archive archive = 0;
+    require(R_SUCCEEDED(FSUSER_OpenArchive(
+        &archive, ARCHIVE_ROMFS, fsMakePath(PATH_EMPTY, NULL))));
+    Handle file = 0;
+    require(R_SUCCEEDED(FSUSER_OpenFile(
+        &file, archive, fsMakePath(PATH_ASCII, "/payload.txt"),
+        FS_OPEN_READ, 0)));
+    u64 file_size = 0;
+    require(R_SUCCEEDED(FSFILE_GetSize(file, &file_size)) && file_size == 6);
+    char payload[6] = {0};
+    u32 bytes_read = 0;
+    require(R_SUCCEEDED(FSFILE_Read(file, &bytes_read, 1, payload, 5)) &&
+            bytes_read == 5 && memcmp(payload, "urora", 5) == 0);
+    require(R_SUCCEEDED(FSFILE_Close(file)));
+    require(R_SUCCEEDED(FSUSER_CloseArchive(archive)));
+    say("ctru: fs read ok");
     say("ctru: main start");
 
     char *block = malloc(100000);
