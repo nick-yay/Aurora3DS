@@ -1204,7 +1204,13 @@ void test_srv_and_apt_ipc_startup_commands() {
     guest.save_ipc_word(1, result + 0xC8U);
     guest.svc(kExitProcess);
 
-    check(guest.run().status == RunStatus::process_exited,
+    const RunResult execution = guest.run();
+    if (execution.status != RunStatus::process_exited) {
+        std::cerr << "APT IPC stop status=" << static_cast<int>(execution.status)
+                  << " pc=0x" << std::hex << guest.kernel.visible_state().program_counter
+                  << std::dec << " steps=" << execution.steps_executed << '\n';
+    }
+    check(execution.status == RunStatus::process_exited,
           "SRV and APT command sequence completes through guest IPC");
     check(guest.data(result) == 0 && guest.data(kSrvHandle) != 0,
           "ConnectToPort returns a live SRV session");
