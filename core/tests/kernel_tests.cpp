@@ -771,7 +771,7 @@ void test_thread_and_handle_limits() {
 }
 
 void test_debug_output() {
-    for (const std::uint32_t bad : {0x5000U, 0x2FFFU}) {
+    for (const std::uint32_t bad : {0x8000U, 0x9FFFU}) {
         Guest guest;
         guest.print('A');
         guest.mov(0, bad & ~0xFFU);
