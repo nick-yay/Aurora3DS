@@ -471,7 +471,7 @@ Kernel::Stop Kernel::dispatch_srq(AddressSpace& memory,
     service_sessions_[object - 1U] = {object, ServiceKind::apt};
 
     const std::uint32_t reply[] = {
-        make_ipc_header(5U, 3U, 0U), kResultSuccess, 0U, service_handle.value};
+        make_ipc_header(5U, 1U, 2U), kResultSuccess, 0x10U, service_handle.value};
     for (std::size_t index = 0; index < 4U; ++index) {
         if (!memory.write32(command_address +
                                 static_cast<std::uint32_t>(index * 4U),
