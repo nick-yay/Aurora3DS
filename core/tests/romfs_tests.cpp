@@ -138,11 +138,13 @@ int main() {
     check(romfs.read("/hello.txt", 0, nullptr, 1, read) == RomFsStatus::invalid_buffer &&
               read == 77 && std::string(output, sizeof(output)) == original,
           "invalid buffer preserves outputs");
-    check(romfs.file_size("/../hello.txt", size) == RomFsStatus::invalid_path && size == 5,
+    size = 99;
+    check(romfs.file_size("/../hello.txt", size) == RomFsStatus::invalid_path && size == 99,
           "path traversal is rejected");
-    check(romfs.file_size(std::string(5000, 'x'), size) == RomFsStatus::invalid_path,
+    check(romfs.file_size("/" + std::string(5000, 'x'), size) == RomFsStatus::invalid_path &&
+              size == 99,
           "oversized query path is rejected before lookup");
-    check(romfs.file_size("/missing", size) == RomFsStatus::not_found && size == 5,
+    check(romfs.file_size("/missing", size) == RomFsStatus::not_found && size == 99,
           "missing path preserves output size");
 
     Bytes malformed = make_level3();
