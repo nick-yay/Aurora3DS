@@ -1007,7 +1007,7 @@ void test_address_arbiter() {
     guest.str(0, kResults + 8);
     guest.arbitrate(1, word + 1, 0);
     guest.str(0, kResults + 12);
-    guest.arbitrate(1, 0x5000, 0);
+    guest.arbitrate(1, 0x8000, 0);
     guest.str(0, kResults + 16);
     guest.arbitrate(5, word, 0);
     guest.str(0, kResults + 20);
