@@ -1309,11 +1309,11 @@ void test_wait_synchronization_n_wait_any() {
     blocked.ldr(0, kEvent + 4U);
     blocked.str(0, handles + 4U);
     blocked.create(0x3FU, kThreadA);
-    blocked.mov(0, 0xFFFFFFFFU);
+    blocked.mvn(0, 0U);
     blocked.word(1, kData + handles);
     blocked.mov(2, 2U);
     blocked.mov(3, 0U);
-    blocked.mov(4, 0xFFFFFFFFU);
+    blocked.mvn(4, 0U);
     blocked.svc(kWaitAny);
     blocked.copy(0, 1);
     blocked.str(0, kResults);
