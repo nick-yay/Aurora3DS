@@ -107,3 +107,15 @@ Em 24/12/2026, as cinco suítes passaram no CI (Linux x86-64, Debug e Release). 
 Pendente: esta etapa compila para arm64-v8a, mas não foi executada em ARM. O ADB deixou de estar disponível, então as suítes e o botão "Executar .3dsx (libctru)" ainda não foram validados no Redmi 13C.
 
 Escolhas do projeto, não confirmadas em hardware: STM grava PC como endereço da instrução mais 8 e o limite de memória informado ao programa é o de 64 MiB do emulador. Isto não é compatibilidade geral com homebrew nem com Persona Q.
+
+
+## IPC e descoberta srv: — implementação inicial
+
+A biblioteca ganhou parser de cabeçalho IPC limitado ao bloco TLS, SVC
+`ConnectToPort` para `srv:`, `srv:RegisterClient` e
+`srv:GetServiceHandle` restrito a `APT:U` e `APT:A`. APT ainda é apenas um
+endpoint descoberto; nenhum comando APT é tratado como sucesso. Contratos e
+limites estão em `docs/compatibility/IPC.md`.
+
+Pendente: build e testes desta mudança; nenhuma validação foi feita no Redmi
+nesta etapa. O endpoint APT ainda não permite inicializar libctru.

@@ -2,6 +2,7 @@
 
 #include <aurora/address_space.hpp>
 #include <aurora/core.hpp>
+#include <aurora/ipc.hpp>
 #include <aurora/kernel_objects.hpp>
 #include <aurora/scheduler.hpp>
 
@@ -78,10 +79,20 @@ private:
         std::uint32_t size = 0;
     };
 
+    enum class ServiceKind : std::uint8_t { srv, apt };
+    struct ServiceSession {
+        KernelObjectId object = 0;
+        ServiceKind service = ServiceKind::srv;
+    };
+
     // An empty value means that execution continues.
     using Stop = std::optional<RunStatus>;
 
     Stop supervisor_call(AddressSpace& memory, std::uint32_t number) noexcept;
+    Stop connect_to_port(AddressSpace& memory) noexcept;
+    Stop send_sync_request(AddressSpace& memory) noexcept;
+    Stop dispatch_srq(AddressSpace& memory, const IpcMessageView& message,
+                      std::uint32_t command_address) noexcept;
     Stop control_memory(AddressSpace& memory) noexcept;
     Stop create_thread(AddressSpace& memory) noexcept;
     Stop exit_thread() noexcept;
@@ -119,6 +130,7 @@ private:
     std::array<Thread, max_threads> threads_{};
     std::vector<ThreadId> expired_;
     std::vector<Heap> heaps_;
+    std::array<ServiceSession, max_handles + 2U * max_threads> service_sessions_{};
     std::string debug_output_;
     std::size_t current_ = 0;
     std::size_t live_threads_ = 0;

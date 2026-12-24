@@ -18,6 +18,8 @@ Números, registradores e códigos de erro conferidos no 3dbrew e no libctru. "V
 | 0x23 | CloseHandle | Validado | Pseudo-handles não suportados |
 | 0x24 | WaitSynchronization1 | Validado | Threads e eventos; timeout negativo só -1 (infinito) |
 | 0x28 | GetSystemTick | Validado | Uma instrução = um tick (aproximação) |
+| 0x2D | ConnectToPort | Implementado, pendente validação | Só abre `srv:` |
+| 0x32 | SendSyncRequest | Implementado, pendente validação | Envelope IPC estrito; `srv:RegisterClient` e `srv:GetServiceHandle` para `APT:U`/`APT:A`; comandos APT não suportados |
 | 0x38 | GetResourceLimit | Validado | Só o processo atual |
 | 0x39 | GetResourceLimitLimitValues | Validado | Só COMMIT, com o limite de 64 MiB do emulador, não o do 3DS |
 | 0x3A | GetResourceLimitCurrentValues | Validado | Só COMMIT, igual à memória mapeada |

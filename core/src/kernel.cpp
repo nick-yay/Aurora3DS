@@ -65,6 +65,7 @@ bool Kernel::reset(AddressSpace& memory, std::uint32_t entry_point,
         memory.unmap(heap.base, heap.size);
     }
     heaps_.clear();
+    service_sessions_.fill(ServiceSession{});
     current_ = 0;
     live_threads_ = 0;
     next_wait_sequence_ = 0;
@@ -305,12 +306,14 @@ Kernel::Stop Kernel::supervisor_call(AddressSpace& memory,
     case 0x21U: return create_address_arbiter();
     case 0x22U: return arbitrate_address(memory);
     case 0x24U: return wait_synchronization();
+    case 0x2DU: return connect_to_port(memory);
     case 0x28U: {
         const std::uint64_t tick = current_tick();
         cpu_.set_register(0, static_cast<std::uint32_t>(tick));
         cpu_.set_register(1, static_cast<std::uint32_t>(tick >> 32U));
         return std::nullopt;
     }
+    case 0x32U: return send_sync_request(memory);
     case 0x38U: return get_resource_limit();
     case 0x39U: return get_resource_limit_values(memory, false);
     case 0x3AU: return get_resource_limit_values(memory, true);
@@ -318,6 +321,168 @@ Kernel::Stop Kernel::supervisor_call(AddressSpace& memory,
     case 0x3DU: return output_debug_string(memory);
     default: return RunStatus::unsupported_supervisor_call;
     }
+}
+
+Kernel::Stop Kernel::connect_to_port(AddressSpace& memory) noexcept {
+    const std::uint32_t output_address = argument(0);
+    const std::uint32_t name_address = argument(1);
+    char name[9]{};
+    std::size_t length = 0;
+    bool terminated = false;
+    for (; length < sizeof(name); ++length) {
+        const std::uint64_t address =
+            static_cast<std::uint64_t>(name_address) + length;
+        if (address >= (std::uint64_t{1} << 32U)) {
+            return RunStatus::memory_fault;
+        }
+        std::uint8_t byte = 0;
+        if (!memory.read8(static_cast<std::uint32_t>(address), byte)) {
+            return RunStatus::memory_fault;
+        }
+        if (byte == 0) {
+            terminated = true;
+            break;
+        }
+        if (length < 8U) {
+            name[length] = static_cast<char>(byte);
+        }
+    }
+    if (!terminated || length != 4U || name[0] != 's' || name[1] != 'r' ||
+        name[2] != 'v' || name[3] != ':') {
+        return RunStatus::unsupported_supervisor_call;
+    }
+
+    KernelHandle handle{};
+    if (!objects_.create_stateless(KernelObjectType::ipc_session, handle)) {
+        return RunStatus::kernel_failure;
+    }
+    KernelObjectId object = 0;
+    if (!objects_.lookup(handle, object) || object == 0 ||
+        object > service_sessions_.size()) {
+        objects_.close(handle);
+        return RunStatus::kernel_failure;
+    }
+    service_sessions_[object - 1U] = {object, ServiceKind::srv};
+    if (!memory.write32(output_address, handle.value)) {
+        service_sessions_[object - 1U] = ServiceSession{};
+        objects_.close(handle);
+        return RunStatus::memory_fault;
+    }
+    set_result(kResultSuccess);
+    return std::nullopt;
+}
+
+Kernel::Stop Kernel::send_sync_request(AddressSpace& memory) noexcept {
+    const KernelHandle handle{argument(0)};
+    if (is_pseudo_handle(handle.value)) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+    KernelObjectId object = 0;
+    KernelObjectType type = KernelObjectType::event;
+    if (!objects_.lookup(handle, object) || !objects_.type_of(handle, type) ||
+        type != KernelObjectType::ipc_session || object == 0 ||
+        object > service_sessions_.size() ||
+        service_sessions_[object - 1U].object != object) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+
+    const std::uint64_t command_address =
+        static_cast<std::uint64_t>(cpu_.save_state().thread_pointer) + 0x80U;
+    if (command_address + kMaxIpcWords * sizeof(std::uint32_t) >
+        (std::uint64_t{1} << 32U)) {
+        return RunStatus::memory_fault;
+    }
+    std::array<std::uint32_t, kMaxIpcWords> words{};
+    for (std::size_t index = 0; index < words.size(); ++index) {
+        const std::uint64_t address =
+            command_address + index * sizeof(std::uint32_t);
+        if (!memory.read32(static_cast<std::uint32_t>(address), words[index])) {
+            return RunStatus::memory_fault;
+        }
+    }
+    IpcMessageView message{};
+    if (parse_ipc_message(words.data(), words.size(), message) !=
+        IpcParseStatus::success) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    if (service_sessions_[object - 1U].service != ServiceKind::srv) {
+        // APT command semantics are deliberately not guessed yet.
+        return RunStatus::unsupported_supervisor_call;
+    }
+    return dispatch_srq(memory, message,
+                        static_cast<std::uint32_t>(command_address));
+}
+
+Kernel::Stop Kernel::dispatch_srq(AddressSpace& memory,
+                                  const IpcMessageView& message,
+                                  std::uint32_t command_address) noexcept {
+    if (message.command_id == 1U &&
+        message.normal_parameter_count == 0U &&
+        message.translated_word_count == 2U &&
+        message.translated_parameters[0] == 0x20U) {
+        // srv:RegisterClient asks the kernel to substitute the current PID.
+        // PIDs are not modeled, so the placeholder is accepted and ignored.
+        if (!memory.write32(command_address,
+                            make_ipc_header(message.command_id, 1U, 0U)) ||
+            !memory.write32(command_address + 4U, kResultSuccess)) {
+            return RunStatus::memory_fault;
+        }
+        set_result(kResultSuccess);
+        return std::nullopt;
+    }
+    if (message.command_id != 5U ||
+        message.normal_parameter_count != 4U ||
+        message.translated_word_count != 0U) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+
+    const std::uint32_t name_length = message.normal_parameters[2];
+    const std::uint32_t flags = message.normal_parameters[3];
+    if (name_length > 8U || flags > 1U) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    char name[8]{};
+    const std::uint32_t name_words[2] = {
+        message.normal_parameters[0], message.normal_parameters[1]};
+    for (std::size_t index = 0; index < 8U; ++index) {
+        name[index] = static_cast<char>(
+            (name_words[index / 4U] >> ((index % 4U) * 8U)) & 0xFFU);
+    }
+    const bool apt_user = name_length == 5U && name[0] == 'A' &&
+        name[1] == 'P' && name[2] == 'T' && name[3] == ':' && name[4] == 'U';
+    const bool apt_application = name_length == 5U && name[0] == 'A' &&
+        name[1] == 'P' && name[2] == 'T' && name[3] == ':' && name[4] == 'A';
+    if (!apt_user && !apt_application) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+
+    KernelHandle service_handle{};
+    if (!objects_.create_stateless(KernelObjectType::ipc_session, service_handle)) {
+        return RunStatus::kernel_failure;
+    }
+    KernelObjectId object = 0;
+    if (!objects_.lookup(service_handle, object) || object == 0 ||
+        object > service_sessions_.size()) {
+        objects_.close(service_handle);
+        return RunStatus::kernel_failure;
+    }
+    service_sessions_[object - 1U] = {object, ServiceKind::apt};
+
+    const std::uint32_t reply[] = {
+        make_ipc_header(5U, 3U, 0U), kResultSuccess, 0U, service_handle.value};
+    for (std::size_t index = 0; index < 4U; ++index) {
+        if (!memory.write32(command_address +
+                                static_cast<std::uint32_t>(index * 4U),
+                            reply[index])) {
+            service_sessions_[object - 1U] = ServiceSession{};
+            objects_.close(service_handle);
+            return RunStatus::memory_fault;
+        }
+    }
+    set_result(kResultSuccess);
+    return std::nullopt;
 }
 
 // Only whole-region FREE, ALLOC, and linear ALLOC. Requests whose hardware
@@ -643,7 +808,19 @@ Kernel::Stop Kernel::handle_call(std::uint32_t number) noexcept {
 
     KernelObjectResult result;
     if (number == 0x23U) {
-        result = objects_.close(handle);
+        KernelObjectId closed_session = 0;
+        KernelObjectType closed_type = KernelObjectType::event;
+        if (objects_.lookup(handle, closed_session) &&
+            objects_.type_of(handle, closed_type) &&
+            closed_type == KernelObjectType::ipc_session) {
+            result = objects_.close(handle);
+            if (result && closed_session != 0 &&
+                closed_session <= service_sessions_.size()) {
+                service_sessions_[closed_session - 1U] = ServiceSession{};
+            }
+        } else {
+            result = objects_.close(handle);
+        }
     } else if (number == 0x19U) {
         result = objects_.reset_event(handle);
     } else {

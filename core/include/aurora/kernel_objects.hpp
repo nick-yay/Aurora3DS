@@ -24,6 +24,7 @@ enum class KernelObjectType : std::uint8_t {
     thread = 2,
     address_arbiter = 3,
     resource_limit = 4,
+    ipc_session = 5,
 };
 
 enum class KernelObjectStatus : std::uint8_t {
