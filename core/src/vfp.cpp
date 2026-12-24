@@ -43,18 +43,60 @@ struct Format<double> {
     }
 };
 
+// The VFP11 replaces subnormals with a positive zero, whatever their sign.
 template <typename Value>
 Value flush(Value value) noexcept {
-    return std::fpclassify(value) == FP_SUBNORMAL ? std::copysign(Value{0}, value)
-                                                  : value;
+    return std::fpclassify(value) == FP_SUBNORMAL ? Value{0} : value;
+}
+
+template <typename Value>
+Value read_unflushed(const Registers& registers, unsigned index) noexcept {
+    const auto bits = Format<Value>::load(registers, index);
+    Value value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
 }
 
 template <typename Value>
 Value read(const Registers& registers, unsigned index) noexcept {
-    const auto bits = Format<Value>::load(registers, index);
-    Value value;
-    std::memcpy(&value, &bits, sizeof(value));
-    return flush(value);
+    return flush(read_unflushed<Value>(registers, index));
+}
+
+// Tiny results are detected before rounding, so a result that the host rounded
+// up to the minimum normal, or down to zero, needs a check of the exact value.
+// Sums need none: they are exact in this range.
+template <typename Value>
+Value multiply(Value left, Value right) noexcept {
+    constexpr Value minimum = std::numeric_limits<Value>::min();
+    constexpr Value epsilon = std::numeric_limits<Value>::epsilon();
+    constexpr Value scale = 1 / (epsilon * epsilon);
+    const Value result = left * right;
+    const Value magnitude = std::fabs(result);
+    if (!(magnitude <= minimum) || left == 0 || right == 0) {
+        return result;
+    }
+    if (magnitude < minimum) {
+        return 0;
+    }
+    // Scaling keeps the difference from the exact product representable.
+    const Value smaller = std::fmin(std::fabs(left), std::fabs(right));
+    const Value larger = std::fmax(std::fabs(left), std::fabs(right));
+    return std::fma(smaller * scale, larger, -(minimum * scale)) < 0 ? Value{0} : result;
+}
+
+template <typename Value>
+Value divide(Value left, Value right) noexcept {
+    constexpr Value minimum = std::numeric_limits<Value>::min();
+    const Value result = left / right;
+    if (!(std::fabs(result) <= minimum) || left == 0 || std::isinf(right)) {
+        return result;
+    }
+    return std::fabs(left) < minimum * std::fabs(right) ? Value{0} : result;
+}
+
+float narrow(double value) noexcept {
+    const bool tiny = value != 0 && std::fabs(value) < std::numeric_limits<float>::min();
+    return tiny ? 0.0F : static_cast<float>(value);
 }
 
 template <typename Value>
@@ -113,15 +155,15 @@ bool execute(std::uint32_t instruction, unsigned vd, unsigned vn, unsigned vm,
         const Value right = read<Value>(registers, vm);
         Value result;
         if (operation == 0U) {  // VMLA and VMLS round the product separately.
-            const Value product = flush(static_cast<Value>(left * right));
+            const Value product = multiply(left, right);
             const Value accumulator = read<Value>(registers, vd);
             result = bit6 ? accumulator - product : accumulator + product;
         } else if (operation == 2U && !bit6) {
-            result = left * right;
+            result = multiply(left, right);
         } else if (operation == 3U) {
             result = bit6 ? left - right : left + right;
         } else if (operation == 4U && !bit6) {
-            result = left / right;
+            result = divide(left, right);
         } else {
             return false;
         }
@@ -152,13 +194,14 @@ bool execute(std::uint32_t instruction, unsigned vd, unsigned vn, unsigned vm,
     case 0x1U:  // VSQRT
         write(registers, vd, std::sqrt(read<Value>(registers, vm)));
         return true;
-    case 0x4U:  // VCMP and VCMPE
+    case 0x4U:  // VCMP and VCMPE, which ignore flush-to-zero
     case 0x5U: {
         if (extension == 0x5U && (instruction & 0x2FU) != 0) {
             return false;
         }
-        const Value right = extension == 0x5U ? Value{0} : read<Value>(registers, vm);
-        fpscr = (fpscr & 0x0FFFFFFFU) | compare(read<Value>(registers, vd), right);
+        const Value right = extension == 0x5U ? Value{0} : read_unflushed<Value>(registers, vm);
+        fpscr = (fpscr & 0x0FFFFFFFU) |
+                compare(read_unflushed<Value>(registers, vd), right);
         return true;
     }
     case 0x8U: {  // VCVT from integer
@@ -214,7 +257,7 @@ bool execute_data_processing(std::uint32_t instruction, Registers& registers,
             if (m_bit != 0) {
                 return false;
             }
-            write(registers, single_d, static_cast<float>(read<double>(registers, m)));
+            write(registers, single_d, narrow(read<double>(registers, m)));
         } else {
             if (d_bit != 0) {
                 return false;

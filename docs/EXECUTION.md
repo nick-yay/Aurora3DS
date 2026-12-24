@@ -97,3 +97,13 @@ A CPU passou a executar código C comum compilado para ARMv6K, e `SVC` virou um 
 Em 23/12/2026, as cinco suítes passaram no Redmi 13C. O teste de ponta a ponta confere as mensagens, a ordem das threads, `5! = 120` e a saída limpa, com o mesmo resultado para orçamentos de 1 e de 1000 instruções, e após stop/start e reload com as duas threads vivas. O APK com o botão "Executar programa em C (threads)" compilou e foi instalado no aparelho. A hierarquia da interface, após o toque no botão, confirmou as seis mensagens, 224 instruções e encerramento normal.
 
 Escolhas do projeto, não confirmadas em hardware: uma instrução por tick, tamanho e posição da pilha principal, `SleepThread(0)` como yield e encerramento do processo quando a última thread termina. Isto não é compatibilidade com homebrew nem com Persona Q.
+
+## Primeiro .3dsx com libctru
+
+O programa próprio `core/fixtures/ctru_demo/main.c`, compilado no CI com devkitARM e libctru, executa até o fim: inicialização da libctru, heaps, ponto flutuante, `printf`, uma thread com trava e evento da libctru e saída limpa. Para isso a CPU ganhou VFP parcial, exclusivos, halfword e multiplicação longa; o kernel ganhou `ControlMemory`, TLS, address arbiter e limites de recurso; e a sessão ganhou o carregador 3DSX.
+
+Em 24/12/2026, as cinco suítes passaram no CI (Linux x86-64, Debug e Release). O teste de ponta a ponta confere as mensagens, a saída limpa, a liberação dos heaps e o mesmo número de instruções com orçamentos de 1 e de 1000, após stop/start e após reload com a segunda thread viva.
+
+Pendente: esta etapa compila para arm64-v8a, mas não foi executada em ARM. O ADB deixou de estar disponível, então as suítes e o botão "Executar .3dsx (libctru)" ainda não foram validados no Redmi 13C.
+
+Escolhas do projeto, não confirmadas em hardware: STM grava PC como endereço da instrução mais 8 e o limite de memória informado ao programa é o de 64 MiB do emulador. Isto não é compatibilidade geral com homebrew nem com Persona Q.

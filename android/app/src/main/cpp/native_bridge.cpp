@@ -251,7 +251,7 @@ jstring run_program_for_java(JNIEnv* environment, const std::uint8_t* begin,
     } catch (const std::exception& error) {
         return to_java_string(
             environment,
-            std::string("ExceÃ§Ã£o ao executar o programa em C: ") + error.what());
+            std::string("Exceção ao executar o programa em C: ") + error.what());
     } catch (...) {
         return to_java_string(
             environment, "Falha inesperada ao executar o programa em C.");
