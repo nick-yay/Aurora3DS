@@ -1,7 +1,6 @@
 #include <aurora/kernel.hpp>
 
 #include <algorithm>
-#include <cstdio>
 #include <iterator>
 #include <limits>
 
@@ -396,10 +395,6 @@ Kernel::Stop Kernel::connect_to_port(AddressSpace& memory) noexcept {
     }
     if (!terminated || length != 4U || name[0] != 's' || name[1] != 'r' ||
         name[2] != 'v' || name[3] != ':') {
-        std::fprintf(stderr, "ConnectToPort rejected name at 0x%x: len=%zu term=%d bytes=%02x %02x %02x %02x\n",
-                     name_address, length, terminated, static_cast<unsigned char>(name[0]),
-                     static_cast<unsigned char>(name[1]), static_cast<unsigned char>(name[2]),
-                     static_cast<unsigned char>(name[3]));
         return RunStatus::unsupported_supervisor_call;
     }
 

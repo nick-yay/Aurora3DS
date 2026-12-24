@@ -244,7 +244,7 @@ void test_scheduler_stops_at_each_deadline() {
 // Guest programs.
 
 constexpr std::uint32_t kCode = 0x1000;
-constexpr std::uint32_t kData = 0x2000;
+constexpr std::uint32_t kData = 0x9000;
 constexpr std::uint32_t kStack = 0x8000;
 constexpr std::uint32_t kThreadA = 0x1400;
 constexpr std::uint32_t kThreadB = 0x1800;
@@ -312,7 +312,7 @@ struct Guest {
     std::uint32_t cursor = kCode;
 
     Guest() {
-        check(memory.map(kCode, 0x1000,
+        check(memory.map(kCode, 0x7000,
                          Permission::read | Permission::write | Permission::execute)
                   .success,
               "map code");
