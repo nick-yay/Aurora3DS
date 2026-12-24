@@ -620,6 +620,8 @@ void test_libctru_program() {
     const Bytes bytes(std::begin(aurora::fixtures::ctru_demo_3dsx),
                       std::end(aurora::fixtures::ctru_demo_3dsx));
     const std::string expected =
+        "ctru: srv init ok\n"
+        "ctru: apt init ok\n"
         "ctru: main start\n"
         "ctru: sqrt(2)=1.4142 1/3=0.333333 ok\n"
         "ctru: worker start\n"

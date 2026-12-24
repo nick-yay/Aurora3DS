@@ -1270,6 +1270,7 @@ void test_srv_and_apt_ipc_startup_commands() {
 void test_wait_synchronization_n_wait_any() {
     constexpr std::uint32_t handles = 0x340U;
     Guest guest;
+    guest.base();
     guest.event(0U);
     guest.mov(1, 0U);
     guest.svc(kCreateEvent);
