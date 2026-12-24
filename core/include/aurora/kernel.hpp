@@ -3,6 +3,7 @@
 #include <aurora/address_space.hpp>
 #include <aurora/core.hpp>
 #include <aurora/ipc.hpp>
+#include <aurora/hid.hpp>
 #include <aurora/kernel_objects.hpp>
 #include <aurora/scheduler.hpp>
 
@@ -60,6 +61,9 @@ public:
 
     // OutputDebugString messages, one per line, truncated at max_debug_bytes.
     const std::string& debug_output() const noexcept;
+    // Publishes an updated HID page to every mapped shared-memory view and
+    // signals both PAD events.
+    bool publish_hid(AddressSpace& memory, const HidSharedMemory::Image& image) noexcept;
 
 private:
     // Indexed by the scheduler slot of `id`. The context of the current thread
@@ -84,10 +88,16 @@ private:
         std::uint32_t size = 0;
     };
 
-    enum class ServiceKind : std::uint8_t { srv, apt };
+    enum class ServiceKind : std::uint8_t { srv, apt, hid };
     struct ServiceSession {
         KernelObjectId object = 0;
         ServiceKind service = ServiceKind::srv;
+    };
+
+    struct HidMapping {
+        std::uint32_t base = 0;
+        Permission permissions = Permission::none;
+        bool active = false;
     };
 
     // An empty value means that execution continues.
@@ -100,6 +110,11 @@ private:
                       std::uint32_t command_address) noexcept;
     Stop dispatch_apt(AddressSpace& memory, const IpcMessageView& message,
                       std::uint32_t command_address) noexcept;
+    Stop dispatch_hid(AddressSpace& memory, const IpcMessageView& message,
+                      std::uint32_t command_address) noexcept;
+    Stop query_memory(const AddressSpace& memory) noexcept;
+    Stop map_memory_block(AddressSpace& memory) noexcept;
+    Stop unmap_memory_block(AddressSpace& memory) noexcept;
     Stop control_memory(AddressSpace& memory) noexcept;
     Stop create_thread(AddressSpace& memory) noexcept;
     Stop exit_thread() noexcept;
@@ -129,6 +144,7 @@ private:
     bool lookup(KernelHandle handle, KernelObjectType type,
                 KernelObjectId& out) const noexcept;
     bool signal(KernelObjectId object) noexcept;
+    bool has_hid_event_waiter() const noexcept;
     bool handoff_mutex(KernelObjectId object) noexcept;
     bool wake(std::size_t index, KernelObjectId object) noexcept;
     void end_wait(std::size_t index, std::uint32_t result) noexcept;
@@ -149,11 +165,16 @@ private:
     // service sessions that libctru opens for each command.
     KernelObjectId apt_lock_object_ = 0;
     bool apt_wakeup_pending_ = false;
+    KernelObjectId hid_memory_object_ = 0;
+    std::array<KernelObjectId, 5> hid_event_objects_{};
+    std::array<HidMapping, 8> hid_mappings_{};
+    HidSharedMemory::Image hid_image_{};
     std::string debug_output_;
     std::size_t current_ = 0;
     std::size_t live_threads_ = 0;
     std::uint64_t next_wait_sequence_ = 0;
     bool active_ = false;
+    bool waiting_for_input_ = false;
     // Repeated by run once the process has stopped.
     RunResult stopped_{RunStatus::kernel_failure, 0, 0, 0};
 };

@@ -5,6 +5,7 @@ Números, registradores e códigos de erro conferidos no 3dbrew e no libctru. "V
 | Nº | Chamada | Estado | Limitações |
 |---|---|---|---|
 | 0x01 | ControlMemory | Validado | Só ALLOC, ALLOC linear e FREE; FREE exige a região inteira de uma alocação; até 64 regiões |
+| 0x02 | QueryMemory | Implementado | Retorna região livre, privada ou mapeada pelo HID via registradores; flags de página são zero |
 | 0x03 | ExitProcess | Validado | |
 | 0x08 | CreateThread | Validado | Núcleos -2, -1 e 0; um só núcleo emulado; entrada Thumb não suportada |
 | 0x09 | ExitThread | Validado | A saída da última thread encerra o processo |
@@ -13,13 +14,15 @@ Números, registradores e códigos de erro conferidos no 3dbrew e no libctru. "V
 | 0x17 | CreateEvent | Validado | Oneshot e sticky; pulse não suportado |
 | 0x18 | SignalEvent | Validado | |
 | 0x19 | ClearEvent | Validado | |
+| 0x1F | MapMemoryBlock | Implementado | Bloco HID de uma página, em modo leitura |
+| 0x20 | UnmapMemoryBlock | Implementado | Remove o mapa HID no endereço informado |
 | 0x21 | CreateAddressArbiter | Validado | |
 | 0x22 | ArbitrateAddress | Validado | Tipos 0, 1 e 3; os que decrementam (2 e 4) não são suportados porque as fontes divergem |
 | 0x23 | CloseHandle | Validado | Pseudo-handles não suportados |
 | 0x24 | WaitSynchronization1 | Validado | Threads e eventos; timeout negativo só -1 (infinito) |
 | 0x28 | GetSystemTick | Validado | Uma instrução = um tick (aproximação) |
 | 0x2D | ConnectToPort | Implementado, pendente validação | Só abre `srv:` |
-| 0x32 | SendSyncRequest | Implementado, pendente validação | Envelope IPC estrito; `srv:RegisterClient` e `srv:GetServiceHandle` para `APT:U`/`APT:A`; comandos APT não suportados |
+| 0x32 | SendSyncRequest | Implementado | Envelope IPC e comandos documentados de `srv:`, APT e HID. Consulte [IPC.md](IPC.md) |
 | 0x38 | GetResourceLimit | Validado | Só o processo atual |
 | 0x39 | GetResourceLimitLimitValues | Validado | Só COMMIT, com o limite de 64 MiB do emulador, não o do 3DS |
 | 0x3A | GetResourceLimitCurrentValues | Validado | Só COMMIT, igual à memória mapeada |

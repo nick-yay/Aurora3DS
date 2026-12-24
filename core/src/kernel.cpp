@@ -18,6 +18,7 @@ constexpr std::uint32_t kResultInvalidAddress = 0xE0E01BF5U;
 constexpr std::uint32_t kResultOutOfMemory = 0xC860180AU;
 constexpr std::uint32_t kResultInvalidPermissions = 0xD9001814U;
 constexpr std::uint32_t kResultSrvAccessDenied = 0xD8E06406U;
+constexpr std::uint32_t kHidSharedMemorySize = 0x1000U;
 
 constexpr std::uint32_t kCurrentThreadHandle = 0xFFFF8000U;
 constexpr std::uint32_t kCurrentProcessHandle = 0xFFFF8001U;
@@ -57,7 +58,14 @@ Kernel::Kernel() : objects_(max_handles, max_handles + 2U * max_threads) {
 
 bool Kernel::reset(AddressSpace& memory, std::uint32_t entry_point,
                    std::uint32_t stack_top) noexcept {
+    for (const HidMapping& mapping : hid_mappings_) {
+        if (mapping.active) {
+            memory.unmap(mapping.base, kHidSharedMemorySize);
+        }
+    }
+    hid_mappings_.fill(HidMapping{});
     active_ = false;
+    waiting_for_input_ = false;
     stopped_ = {RunStatus::kernel_failure, 0, 0, 0};
     scheduler_.clear();
     objects_.clear();
@@ -70,6 +78,9 @@ bool Kernel::reset(AddressSpace& memory, std::uint32_t entry_point,
     service_sessions_.fill(ServiceSession{});
     apt_lock_object_ = 0;
     apt_wakeup_pending_ = false;
+    hid_memory_object_ = 0;
+    hid_event_objects_.fill(0);
+    hid_image_.fill(0);
     current_ = 0;
     live_threads_ = 0;
     next_wait_sequence_ = 0;
@@ -93,6 +104,20 @@ bool Kernel::reset(AddressSpace& memory, std::uint32_t entry_point,
 RunResult Kernel::run(AddressSpace& memory, std::size_t max_instructions) noexcept {
     if (!active_) {
         return stopped_;
+    }
+
+    if (waiting_for_input_) {
+        waiting_for_input_ = false;
+        const Stop scheduled = schedule();
+        if (scheduled) {
+            if (*scheduled == RunStatus::deadlock && has_hid_event_waiter()) {
+                waiting_for_input_ = true;
+                return {RunStatus::waiting_for_input, 0, cpu_.program_counter(), 0};
+            }
+            active_ = false;
+            stopped_ = {*scheduled, 0, cpu_.program_counter(), 0};
+            return stopped_;
+        }
     }
 
     const auto stop = [this](RunStatus status, std::size_t steps,
@@ -124,6 +149,10 @@ RunResult Kernel::run(AddressSpace& memory, std::size_t max_instructions) noexce
         }
         if (!status) {
             status = schedule();
+        }
+        if (status == RunStatus::deadlock && has_hid_event_waiter()) {
+            waiting_for_input_ = true;
+            return {RunStatus::waiting_for_input, steps, cpu_.program_counter(), 0};
         }
         if (status) {
             return stop(*status, steps, step);
@@ -298,6 +327,22 @@ bool Kernel::signal(KernelObjectId object) noexcept {
     }
 }
 
+bool Kernel::has_hid_event_waiter() const noexcept {
+    for (const Thread& thread : threads_) {
+        if (thread.object == 0 || thread.waiting_on == 0) continue;
+        for (std::size_t index = 0; index < thread.wait_object_count; ++index) {
+            const KernelObjectId waited = thread.wait_objects[index];
+            if (hid_event_objects_[0] != 0 && waited == hid_event_objects_[0]) {
+                return true;
+            }
+            if (hid_event_objects_[1] != 0 && waited == hid_event_objects_[1]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::uint32_t Kernel::argument(std::size_t index) const noexcept {
     std::uint32_t value = 0;
     cpu_.get_register(index, value);
@@ -335,6 +380,7 @@ bool Kernel::lookup(KernelHandle handle, KernelObjectType type,
 Kernel::Stop Kernel::supervisor_call(AddressSpace& memory,
                                      std::uint32_t number) noexcept {
     switch (number) {
+    case 0x02U: return query_memory(memory);
     case 0x01U: return control_memory(memory);
     case 0x03U: return RunStatus::process_exited;
     case 0x08U: return create_thread(memory);
@@ -347,6 +393,8 @@ Kernel::Stop Kernel::supervisor_call(AddressSpace& memory,
     case 0x18U:
     case 0x19U:
     case 0x23U: return handle_call(number);
+    case 0x1FU: return map_memory_block(memory);
+    case 0x20U: return unmap_memory_block(memory);
     case 0x21U: return create_address_arbiter();
     case 0x22U: return arbitrate_address(memory);
     case 0x24U: return wait_synchronization();
@@ -453,6 +501,10 @@ Kernel::Stop Kernel::send_sync_request(AddressSpace& memory) noexcept {
         return dispatch_apt(memory, message,
                             static_cast<std::uint32_t>(command_address));
     }
+    if (service_sessions_[object - 1U].service == ServiceKind::hid) {
+        return dispatch_hid(memory, message,
+                            static_cast<std::uint32_t>(command_address));
+    }
     return dispatch_srq(memory, message,
                         static_cast<std::uint32_t>(command_address));
 }
@@ -496,7 +548,13 @@ Kernel::Stop Kernel::dispatch_srq(AddressSpace& memory,
         name[1] == 'P' && name[2] == 'T' && name[3] == ':' && name[4] == 'U';
     const bool apt_application = name_length == 5U && name[0] == 'A' &&
         name[1] == 'P' && name[2] == 'T' && name[3] == ':' && name[4] == 'A';
-    if (!apt_user && !apt_application) {
+    const bool hid_user = name_length == 8U && name[0] == 'h' &&
+        name[1] == 'i' && name[2] == 'd' && name[3] == ':' &&
+        name[4] == 'U' && name[5] == 'S' && name[6] == 'E' && name[7] == 'R';
+    const bool hid_supervisor = name_length == 8U && name[0] == 'h' &&
+        name[1] == 'i' && name[2] == 'd' && name[3] == ':' &&
+        name[4] == 'S' && name[5] == 'P' && name[6] == 'V' && name[7] == 'R';
+    if (!apt_user && !apt_application && !hid_user && !hid_supervisor) {
         // libctru first probes APT:S and falls back to APT:A/APT:U on this
         // normal SRV error response.
         const std::uint32_t reply[] = {
@@ -522,7 +580,8 @@ Kernel::Stop Kernel::dispatch_srq(AddressSpace& memory,
         objects_.close(service_handle);
         return RunStatus::kernel_failure;
     }
-    service_sessions_[object - 1U] = {object, ServiceKind::apt};
+    service_sessions_[object - 1U] = {
+        object, (hid_user || hid_supervisor) ? ServiceKind::hid : ServiceKind::apt};
 
     const std::uint32_t reply[] = {
         make_ipc_header(5U, 1U, 2U), kResultSuccess, 0x10U, service_handle.value};
@@ -537,6 +596,195 @@ Kernel::Stop Kernel::dispatch_srq(AddressSpace& memory,
     }
     set_result(kResultSuccess);
     return std::nullopt;
+}
+
+Kernel::Stop Kernel::dispatch_hid(AddressSpace& memory,
+                                  const IpcMessageView& message,
+                                  std::uint32_t command_address) noexcept {
+    if (message.command_id != 0x0AU || message.normal_parameter_count != 0U ||
+        message.translated_word_count != 0U) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+
+    if (hid_memory_object_ == 0) {
+        KernelHandle initial{};
+        if (!objects_.create_stateless(KernelObjectType::shared_memory, initial) ||
+            !objects_.lookup(initial, hid_memory_object_) || hid_memory_object_ == 0) {
+            if (initial) objects_.close(initial);
+            return RunStatus::kernel_failure;
+        }
+        objects_.retain(hid_memory_object_);
+        objects_.close(initial);
+    }
+    for (std::size_t index = 0; index < hid_event_objects_.size(); ++index) {
+        if (hid_event_objects_[index] != 0) continue;
+        KernelHandle initial{};
+        if (!objects_.create_event(true, false, initial) ||
+            !objects_.lookup(initial, hid_event_objects_[index]) ||
+            hid_event_objects_[index] == 0) {
+            if (initial) objects_.close(initial);
+            return RunStatus::kernel_failure;
+        }
+        objects_.retain(hid_event_objects_[index]);
+        objects_.close(initial);
+    }
+
+    std::array<KernelHandle, 6> handles{};
+    if (!objects_.open_handle(hid_memory_object_, handles[0])) {
+        return RunStatus::kernel_failure;
+    }
+    for (std::size_t index = 0; index < hid_event_objects_.size(); ++index) {
+        if (!objects_.open_handle(hid_event_objects_[index], handles[index + 1U])) {
+            for (const KernelHandle handle : handles) {
+                if (handle) objects_.close(handle);
+            }
+            return RunStatus::kernel_failure;
+        }
+    }
+
+    // libctru's reply uses a shared-handle descriptor for the memory block and
+    // the five event handles. The client closes each handle in hidExit.
+    const std::uint32_t reply[] = {
+        make_ipc_header(0x0AU, 1U, 7U), kResultSuccess, 0x14000000U,
+        handles[0].value, handles[1].value, handles[2].value,
+        handles[3].value, handles[4].value, handles[5].value};
+    for (std::size_t index = 0; index < std::size(reply); ++index) {
+        if (!memory.write32(command_address + static_cast<std::uint32_t>(index * 4U),
+                            reply[index])) {
+            for (const KernelHandle handle : handles) objects_.close(handle);
+            return RunStatus::memory_fault;
+        }
+    }
+    set_result(kResultSuccess);
+    return std::nullopt;
+}
+
+Kernel::Stop Kernel::query_memory(const AddressSpace& memory) noexcept {
+    const MemoryRegionInfo region = memory.query(argument(2));
+    std::uint32_t state = region.mapped ? 5U : 0U;  // Private or free.
+    for (const HidMapping& mapping : hid_mappings_) {
+        if (mapping.active && mapping.base == region.base) {
+            state = 6U;  // Shared.
+            break;
+        }
+    }
+    constexpr std::uint64_t max_page_aligned_size = 0xFFFFF000U;
+    cpu_.set_register(1, region.base);
+    cpu_.set_register(2, static_cast<std::uint32_t>(
+        std::min(region.size, max_page_aligned_size)));
+    cpu_.set_register(3, static_cast<std::uint32_t>(region.permissions));
+    cpu_.set_register(4, state);
+    cpu_.set_register(5, 0);  // Page flags.
+    set_result(kResultSuccess);
+    return std::nullopt;
+}
+
+Kernel::Stop Kernel::map_memory_block(AddressSpace& memory) noexcept {
+    const KernelHandle handle{argument(0)};
+    const std::uint32_t address = argument(1);
+    const std::uint32_t own_permissions = argument(2);
+    const std::uint32_t other_permissions = argument(3);
+    KernelObjectId object = 0;
+    if (!objects_.lookup(handle, object) || object != hid_memory_object_ ||
+        !lookup(handle, KernelObjectType::shared_memory, object)) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+    if (own_permissions > 3U ||
+        (other_permissions > 3U && other_permissions != 0x10000000U)) {
+        set_result(kResultInvalidPermissions);
+        return std::nullopt;
+    }
+    if ((address % AddressSpace::page_size) != 0) {
+        set_result(kResultMisalignedAddress);
+        return std::nullopt;
+    }
+    std::size_t free_mapping = hid_mappings_.size();
+    for (std::size_t index = 0; index < hid_mappings_.size(); ++index) {
+        if (!hid_mappings_[index].active) {
+            free_mapping = index;
+            break;
+        }
+    }
+    if (free_mapping == hid_mappings_.size()) {
+        set_result(kResultOutOfMemory);
+        return std::nullopt;
+    }
+    const Permission permissions = static_cast<Permission>(own_permissions);
+    const AddressSpaceStatus mapped = memory.map(address, kHidSharedMemorySize,
+                                                  permissions);
+    if (!mapped) {
+        set_result(mapped.error.reason == AddressSpaceErrorReason::allocation_failure
+                       ? kResultOutOfMemory
+                       : kResultInvalidAddress);
+        return std::nullopt;
+    }
+
+    const Permission writable = Permission::read | Permission::write;
+    bool copied = static_cast<bool>(
+        memory.protect(address, kHidSharedMemorySize, writable));
+    for (std::size_t offset = 0; copied && offset < hid_image_.size(); ++offset) {
+        copied = static_cast<bool>(
+            memory.write8(address + static_cast<std::uint32_t>(offset),
+                          hid_image_[offset]));
+    }
+    if (!copied || !memory.protect(address, kHidSharedMemorySize, permissions)) {
+        memory.unmap(address, kHidSharedMemorySize);
+        set_result(kResultInvalidAddress);
+        return std::nullopt;
+    }
+    hid_mappings_[free_mapping] = {address, permissions, true};
+    set_result(kResultSuccess);
+    return std::nullopt;
+}
+
+Kernel::Stop Kernel::unmap_memory_block(AddressSpace& memory) noexcept {
+    const KernelHandle handle{argument(0)};
+    const std::uint32_t address = argument(1);
+    KernelObjectId object = 0;
+    if (!objects_.lookup(handle, object) || object != hid_memory_object_ ||
+        !lookup(handle, KernelObjectType::shared_memory, object)) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+    for (HidMapping& mapping : hid_mappings_) {
+        if (!mapping.active || mapping.base != address) continue;
+        if (!memory.unmap(address, kHidSharedMemorySize)) {
+            set_result(kResultInvalidAddress);
+            return std::nullopt;
+        }
+        mapping = HidMapping{};
+        set_result(kResultSuccess);
+        return std::nullopt;
+    }
+    set_result(kResultInvalidAddress);
+    return std::nullopt;
+}
+
+bool Kernel::publish_hid(AddressSpace& memory,
+                         const HidSharedMemory::Image& image) noexcept {
+    hid_image_ = image;
+    for (HidMapping& mapping : hid_mappings_) {
+        if (!mapping.active) continue;
+        const Permission writable = Permission::read | Permission::write;
+        if (!memory.protect(mapping.base, kHidSharedMemorySize, writable)) return false;
+        bool copied = true;
+        for (std::size_t offset = 0; offset < image.size(); ++offset) {
+            if (!memory.write8(mapping.base + static_cast<std::uint32_t>(offset),
+                               image[offset])) {
+                copied = false;
+                break;
+            }
+        }
+        if (!memory.protect(mapping.base, kHidSharedMemorySize, mapping.permissions) ||
+            !copied) return false;
+    }
+    for (std::size_t index = 0; index < 2U; ++index) {
+        if (hid_event_objects_[index] != 0 && !signal(hid_event_objects_[index])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 Kernel::Stop Kernel::dispatch_apt(AddressSpace& memory,

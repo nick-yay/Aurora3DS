@@ -68,6 +68,13 @@ struct AddressSpaceStatus {
     explicit operator bool() const noexcept { return success; }
 };
 
+struct MemoryRegionInfo {
+    std::uint32_t base;
+    std::uint64_t size;
+    Permission permissions;
+    bool mapped;
+};
+
 // Sparse generic memory with 4 KiB aligned, non-overlapping regions and a
 // 64 MiB aggregate backing-store limit. Region creation, removal, and
 // permission changes apply to whole regions only: unmap/protect must name the
@@ -103,6 +110,8 @@ public:
     bool find_overlapping_region(std::uint32_t base, std::uint64_t size,
                                  std::uint32_t& region_base,
                                  std::uint64_t& region_size) const noexcept;
+    // Returns the region or maximal unmapped gap containing address.
+    MemoryRegionInfo query(std::uint32_t address) const noexcept;
     AddressSpaceStatus unmap(std::uint32_t base, std::uint64_t size) noexcept;
     AddressSpaceStatus protect(std::uint32_t base, std::uint64_t size,
                                Permission permissions) noexcept;

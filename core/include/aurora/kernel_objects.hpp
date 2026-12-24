@@ -26,6 +26,7 @@ enum class KernelObjectType : std::uint8_t {
     resource_limit = 4,
     ipc_session = 5,
     mutex = 6,
+    shared_memory = 7,
 };
 
 enum class KernelObjectStatus : std::uint8_t {

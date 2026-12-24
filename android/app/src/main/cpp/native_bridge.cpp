@@ -4,6 +4,7 @@
 #include <aurora/program.hpp>
 
 #include "ctru_demo_3dsx.hpp"
+#include "hid_demo.hpp"
 #include "threads_demo_elf.hpp"
 
 #include <cstdint>
@@ -83,6 +84,7 @@ public:
         case aurora::RunStatus::supervisor_call:
         case aurora::RunStatus::process_exited:
         case aurora::RunStatus::guest_break:
+        case aurora::RunStatus::waiting_for_input:
         case aurora::RunStatus::deadlock:
         case aurora::RunStatus::unsupported_supervisor_call:
         case aurora::RunStatus::kernel_failure:
@@ -212,6 +214,8 @@ std::string describe_stop(const aurora::RunResult& result) {
         return "falha de memória na instrução em " + hex(result.address);
     case aurora::RunStatus::guest_break:
         return "o programa detectou um erro e chamou Break em " + hex(result.address);
+    case aurora::RunStatus::waiting_for_input:
+        return "aguardando entrada";
     case aurora::RunStatus::deadlock:
         return "todas as threads ficaram bloqueadas";
     case aurora::RunStatus::supervisor_call:
@@ -315,42 +319,81 @@ Java_com_aurora3ds_diagnostic_MainActivity_nativeRunCtruDemo(
                                 kCtruDemoBudget);
 }
 
+namespace {
+
+// Activity input callbacks run on the UI thread, which owns this session.
+class HidDiagnostic {
+public:
+    bool sample() {
+        if (session.state() != aurora::SessionState::running) {
+            auto elf = make_elf_fixture();
+            const auto& code = aurora::fixtures::hid_demo_code;
+            elf.resize(kElfCodeOffset + sizeof(code));
+            write_u32(elf, 68, sizeof(code));
+            write_u32(elf, 72, sizeof(code));
+            for (std::size_t i = 0; i < std::size(code); ++i) {
+                write_u32(elf, kElfCodeOffset + i * 4, code[i]);
+            }
+            if (!session.load(elf) || !session.start()) return false;
+            tick = 1;
+        }
+        if (!session.update_hid(input, tick++)) return false;
+        const auto result = session.run_for(aurora::fixtures::hid_demo_step_count);
+        return result && result->status == aurora::RunStatus::step_limit_reached;
+    }
+
+    aurora::HidInput input;
+    aurora::Session session;
+    std::uint64_t tick = 0;
+};
+
+HidDiagnostic& hid_diagnostic() {
+    static HidDiagnostic instance;
+    return instance;
+}
+
+}  // namespace
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_aurora3ds_diagnostic_MainActivity_nativeSetButton(
     JNIEnv*, jobject, jint button_index, jboolean pressed) {
     if (button_index < 0 || button_index >= 12) return -1;
-    // Activity input callbacks run on the UI thread, which owns this session.
-    static aurora::Session session;
-    static aurora::HidInput input;
-    static std::uint64_t tick = 0;
     try {
-        if (session.state() != aurora::SessionState::running) {
-            auto elf = make_elf_fixture();
-            elf.resize(kElfCodeOffset + 16);
-            write_u32(elf, 68, 16);
-            write_u32(elf, 72, 16);
-            write_u32(elf, kElfCodeOffset, 0xE59F1004);      // LDR r1, [pc, #4]
-            write_u32(elf, kElfCodeOffset + 4, 0xE5910000);  // LDR r0, [r1]
-            write_u32(elf, kElfCodeOffset + 8, 0xEAFFFFFC);  // B to entry
-            write_u32(elf, kElfCodeOffset + 12,
-                      aurora::Session::hid_shared_memory_base + 0x1C);
-            if (!session.load(elf) || !session.start()) return -1;
-            input = {};
-            tick = 0;
-        }
+        auto& hid = hid_diagnostic();
         const auto bit = std::uint32_t{1} << button_index;
         if (pressed) {
-            input.buttons |= bit;
+            hid.input.buttons |= bit;
         } else {
-            input.buttons &= ~bit;
+            hid.input.buttons &= ~bit;
         }
-        if (!session.update_hid(input, tick++)) return -1;
-        const auto result = session.run_for(3);
         std::uint32_t buttons = 0;
-        if (!result || result->status != aurora::RunStatus::step_limit_reached ||
-            !session.get_register(0, buttons)) return -1;
+        if (!hid.sample() || !hid.session.get_register(0, buttons)) return -1;
         return static_cast<jint>(buttons);
     } catch (...) {
         return -1;
     }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_aurora3ds_diagnostic_MainActivity_nativeSetTouch(
+    JNIEnv*, jobject, jint x, jint y, jboolean touching) {
+    if (x < 0 || x >= 320 || y < 0 || y >= 240) return -1;
+    try {
+        auto& hid = hid_diagnostic();
+        hid.input.touching = touching;
+        hid.input.touch_x = static_cast<std::uint16_t>(x);
+        hid.input.touch_y = static_cast<std::uint16_t>(y);
+        std::uint32_t coordinates = 0;
+        std::uint32_t active = 0;
+        if (!hid.sample() || !hid.session.get_register(2, coordinates) ||
+            !hid.session.get_register(3, active)) return -1;
+        return active ? static_cast<jint>(coordinates) : -2;
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_aurora3ds_diagnostic_MainActivity_nativeClearHid(JNIEnv*, jobject) {
+    hid_diagnostic().input = {};
 }

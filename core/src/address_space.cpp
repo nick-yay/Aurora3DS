@@ -127,6 +127,22 @@ bool AddressSpace::find_overlapping_region(
     return false;
 }
 
+MemoryRegionInfo AddressSpace::query(std::uint32_t address) const noexcept {
+    const auto next = regions_.upper_bound(address);
+    std::uint64_t gap_base = 0;
+    if (next != regions_.begin()) {
+        const auto previous = std::prev(next);
+        gap_base = std::uint64_t{previous->first} + previous->second.size;
+        if (address < gap_base) {
+            return {previous->first, previous->second.size,
+                    previous->second.permissions, true};
+        }
+    }
+    const std::uint64_t gap_end = next == regions_.end() ? address_limit : next->first;
+    return {static_cast<std::uint32_t>(gap_base), gap_end - gap_base,
+            Permission::none, false};
+}
+
 AddressSpaceStatus AddressSpace::unmap(std::uint32_t base, std::uint64_t size) noexcept {
     const AddressSpaceStatus shape =
         validate_region_request(base, size, AddressSpaceAccessKind::unmap);

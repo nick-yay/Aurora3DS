@@ -1,4 +1,5 @@
 #include <aurora/kernel.hpp>
+#include <aurora/hid.hpp>
 #include <aurora/kernel_memory.hpp>
 #include <aurora/kernel_objects.hpp>
 #include <aurora/scheduler.hpp>
@@ -1306,6 +1307,160 @@ void test_apt_rejects_unmapped_utility_input() {
           "APT AppletUtility rejects unreadable input without changing output");
 }
 
+void test_hid_service_maps_memory_and_signals_events() {
+    constexpr std::uint32_t result = kAptTestResults + 0x100U;
+    constexpr std::uint32_t srv_handle = result;
+    constexpr std::uint32_t hid_handle = result + 4U;
+    constexpr std::uint32_t map_address = 0x10000000U;
+    constexpr std::uint32_t pad0_handle_offset = 0x24U;
+    constexpr std::uint32_t pad1_handle_offset = 0x28U;
+    constexpr std::uint32_t wait0_result_offset = 0x70U;
+    constexpr std::uint32_t wait1_result_offset = 0x74U;
+    constexpr std::uint32_t mapped_pad_offset = 0x78U;
+    constexpr std::uint32_t mapped_touch_offset = 0x7CU;
+
+    Guest guest;
+    constexpr std::uint32_t port_name = 0x80U;
+    constexpr char srv_name[] = "srv:";
+    for (std::size_t index = 0; index < sizeof(srv_name); ++index) {
+        check(guest.memory.write8(kData + port_name + static_cast<std::uint32_t>(index),
+                                  static_cast<std::uint8_t>(srv_name[index])).success,
+              "write SRV port name for HID service");
+    }
+    guest.word(0, kData + srv_handle);
+    guest.word(1, kData + port_name);
+    guest.svc(kConnectToPort);
+    guest.copy(2, 1);
+    guest.word(10, kData);
+    guest.str(2, srv_handle);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(1, 0, 2));
+    guest.write_ipc_word(1, 0x20U);
+    guest.write_ipc_word(2, 0U);
+    guest.send_ipc(srv_handle);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(5, 4, 0));
+    guest.write_ipc_word(1, 0x3A646968U);  // "hid:"
+    guest.write_ipc_word(2, 0x52455355U);  // "USER"
+    guest.write_ipc_word(3, 8U);
+    guest.write_ipc_word(4, 0U);
+    guest.send_ipc(srv_handle);
+    guest.save_ipc_word(3, hid_handle);
+    guest.save_ipc_word(0, result + 8U);
+    guest.save_ipc_word(1, result + 0x0CU);
+    guest.save_ipc_word(2, result + 0x10U);
+
+    guest.write_ipc_word(0, aurora::make_ipc_header(0x0AU, 0U, 0U));
+    guest.send_ipc(hid_handle);
+    for (std::uint32_t index = 0; index < 9U; ++index) {
+        guest.save_ipc_word(index, result + 0x14U + index * 4U);
+    }
+
+    // Invalid alignment and permissions must fail before creating a mapping.
+    guest.word(10, kData);
+    guest.ldr(0, result + 0x20U);
+    guest.word(1, map_address + 1U);
+    guest.mov(2, 3U);
+    guest.mov(3, 3U);
+    guest.svc(0x1FU);
+    guest.word(10, kData);
+    guest.str(0, result + 0x3CU);
+    guest.word(10, kData);
+    guest.ldr(0, result + 0x20U);
+    guest.word(1, map_address);
+    guest.mov(2, 4U);
+    guest.mov(3, 3U);
+    guest.svc(0x1FU);
+    guest.word(10, kData);
+    guest.str(0, result + 0x40U);
+
+    guest.word(10, kData);
+    guest.ldr(0, result + 0x20U);
+    guest.word(1, map_address);
+    guest.mov(2, 3U);
+    guest.mov(3, 3U);
+    guest.svc(0x1FU);  // MapMemoryBlock
+    guest.word(10, kData);
+    guest.str(0, result + 0x44U);
+
+    const std::uint32_t loop = guest.cursor;
+    guest.branch(loop);
+    const std::uint32_t wait_code = guest.cursor;
+    guest.wait(0, result + pad0_handle_offset);
+    guest.word(10, kData);
+    guest.str(0, wait0_result_offset);
+    guest.wait(0, result + pad1_handle_offset);
+    guest.word(10, kData);
+    guest.str(0, wait1_result_offset);
+    guest.word(10, map_address + 0x28U);
+    guest.ldr(0, 0U);
+    guest.word(10, kData);
+    guest.str(0, mapped_pad_offset);
+    guest.word(10, map_address + 0xC8U);
+    guest.ldr(0, 0U);
+    guest.word(10, kData);
+    guest.str(0, mapped_touch_offset);
+    guest.word(10, kData);
+    guest.ldr(0, result + 0x20U);
+    guest.word(1, map_address);
+    guest.svc(0x20U);  // UnmapMemoryBlock
+    guest.word(10, kData);
+    guest.str(0, result + 0x48U);
+    guest.svc(kExitProcess);
+
+    guest.at(loop);
+    guest.branch(wait_code);
+    const RunResult waiting = guest.run(100000);
+    check(waiting.status == RunStatus::waiting_for_input,
+          "guest HID event wait suspends for new input");
+    const std::uint32_t suspended_pc = guest.kernel.visible_state().program_counter;
+    const RunResult still_waiting = guest.run(100000);
+    check(still_waiting.status == RunStatus::waiting_for_input &&
+              still_waiting.steps_executed == 0 &&
+              guest.kernel.visible_state().program_counter == suspended_pc,
+          "repeated runs preserve a guest suspended on HID input");
+    check(guest.data(result + 8U) == aurora::make_ipc_header(5, 1, 2) &&
+              guest.data(result + 0x0CU) == 0 && guest.data(result + 0x10U) == 0x10U &&
+              guest.data(hid_handle) != 0,
+          "srv:GetServiceHandle opens hid:USER with move-handle reply");
+    check(guest.data(result + 0x14U) == aurora::make_ipc_header(0x0AU, 1U, 7U) &&
+              guest.data(result + 0x18U) == 0 && guest.data(result + 0x1CU) == 0x14000000U,
+          "HID:GetIPCHandles returns the expected result and descriptor");
+    const std::uint32_t memory_handle = guest.data(result + 0x20U);
+    const std::uint32_t pad0_handle = guest.data(result + 0x24U);
+    const std::uint32_t pad1_handle = guest.data(result + 0x28U);
+    check(memory_handle != 0 && pad0_handle != 0 && pad1_handle != 0 &&
+              guest.data(result + 0x2CU) != 0 && guest.data(result + 0x30U) != 0 &&
+              guest.data(result + 0x34U) != 0,
+          "HID returns shared memory and five event handles");
+    check(guest.data(result + 0x3CU) != 0 && guest.data(result + 0x40U) != 0 &&
+              guest.data(result + 0x44U) == 0,
+          "MapMemoryBlock rejects bad address and permissions then accepts a valid mapping");
+    std::uint32_t initial_hid_word = 1U;
+    check(guest.memory.read32(map_address, initial_hid_word).success && initial_hid_word == 0,
+          "mapped HID shared memory is readable by the guest");
+
+    aurora::HidSharedMemory hid;
+    aurora::HidInput input{};
+    input.buttons = 1U;
+    input.touching = true;
+    input.touch_x = 123;
+    input.touch_y = 45;
+    hid.sample(input, 99U);
+    check(guest.kernel.publish_hid(guest.memory, hid.image()),
+          "publish HID sample updates mapped guest memory and event handles");
+    check(guest.run(100000).status == RunStatus::process_exited,
+          "guest waits on both HID events and unmaps the memory block");
+    check(guest.data(wait0_result_offset) == 0 && guest.data(wait1_result_offset) == 0 &&
+              guest.data(mapped_pad_offset) == 1U &&
+              guest.data(mapped_touch_offset) == 0x002D007BU,
+          "PAD events wake and mapped HID memory exposes the published sample");
+    std::uint32_t unmapped = 0;
+    check(guest.data(result + 0x48U) == 0 &&
+              !guest.memory.read32(map_address, unmapped),
+          "UnmapMemoryBlock removes the guest mapping");
+}
+
 void test_wait_synchronization_n_wait_any() {
     constexpr std::uint32_t handles = 0x340U;
     Guest guest;
@@ -1545,6 +1700,7 @@ int main() {
     test_address_arbiter();
     test_srv_and_apt_ipc_startup_commands();
     test_apt_rejects_unmapped_utility_input();
+    test_hid_service_maps_memory_and_signals_events();
     test_wait_synchronization_n_wait_any();
     test_mutex_handoff_to_waiting_thread();
     test_apt_lock_shared_between_sessions();

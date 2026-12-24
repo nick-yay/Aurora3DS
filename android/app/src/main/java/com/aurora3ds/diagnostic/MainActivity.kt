@@ -85,6 +85,11 @@ class MainActivity : Activity() {
         )
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && nativeAvailable) nativeClearHid()
+    }
+
     private fun buildScreens(parent: LinearLayout) {
         val card = card()
         parent.addView(card, matchWidth())
@@ -99,7 +104,7 @@ class MainActivity : Activity() {
         )
         addScreen(card, "Tela superior", 400, 240, 1f)
         addSpace(card, 16)
-        addScreen(card, "Tela inferior", 320, 240, 0.8f)
+        addScreen(card, "Tela inferior", 320, 240, 0.8f, touchEnabled = true)
     }
 
     private fun addScreen(
@@ -107,7 +112,8 @@ class MainActivity : Activity() {
         label: String,
         width: Int,
         height: Int,
-        widthFraction: Float
+        widthFraction: Float,
+        touchEnabled: Boolean = false
     ) {
         parent.addView(
             text(label, 15, color(R.color.text_primary), true),
@@ -132,6 +138,47 @@ class MainActivity : Activity() {
             )
         )
         parent.addView(frame, marginParams(top = 8))
+        if (touchEnabled) {
+            val touchStatus = text("Toque na tela inferior para conferir a leitura.",
+                12, color(R.color.text_secondary))
+            parent.addView(touchStatus, marginParams(top = 6))
+            var pointerId = MotionEvent.INVALID_POINTER_ID
+            preview.setOnTouchListener { view, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        pointerId = event.getPointerId(0)
+                        view.parent.requestDisallowInterceptTouchEvent(true)
+                    }
+                    MotionEvent.ACTION_MOVE,
+                    MotionEvent.ACTION_UP,
+                    MotionEvent.ACTION_CANCEL,
+                    MotionEvent.ACTION_POINTER_UP -> Unit
+                    else -> return@setOnTouchListener true
+                }
+                val released = event.actionMasked == MotionEvent.ACTION_CANCEL ||
+                    event.actionMasked == MotionEvent.ACTION_UP ||
+                    (event.actionMasked == MotionEvent.ACTION_POINTER_UP &&
+                        event.getPointerId(event.actionIndex) == pointerId)
+                val index = event.findPointerIndex(pointerId)
+                if (released) {
+                    pointerId = MotionEvent.INVALID_POINTER_ID
+                    view.parent.requestDisallowInterceptTouchEvent(false)
+                }
+                if (released || index >= 0) {
+                    val x = if (released) 0 else
+                        (event.getX(index) * width / view.width).toInt().coerceIn(0, width - 1)
+                    val y = if (released) 0 else
+                        (event.getY(index) * height / view.height).toInt().coerceIn(0, height - 1)
+                    val result = if (nativeAvailable) nativeSetTouch(x, y, !released) else -1
+                    touchStatus.text = when (result) {
+                        -1 -> "Diagnóstico de toque indisponível."
+                        -2 -> "O programa detectou que o toque terminou."
+                        else -> "Toque lido pelo programa: ${result and 0xFFFF}, ${result ushr 16}."
+                    }
+                }
+                true
+            }
+        }
     }
 
     private fun buildDiagnostic(parent: LinearLayout) {
@@ -417,6 +464,8 @@ class MainActivity : Activity() {
     private external fun nativeRunElfDiagnostic(): String
     private external fun nativeRunThreadsDemo(): String
     private external fun nativeRunCtruDemo(): String
+    private external fun nativeClearHid()
+    private external fun nativeSetTouch(x: Int, y: Int, touching: Boolean): Int
     private external fun nativeSetButton(buttonIndex: Int, pressed: Boolean): Int
 }
 

@@ -1,6 +1,7 @@
 #include <aurora/program.hpp>
 
 #include "ctru_demo_3dsx.hpp"
+#include "hid_demo.hpp"
 #include "threads_demo_elf.hpp"
 
 #include <algorithm>
@@ -361,7 +362,14 @@ void test_stop_restart_preserves_guest_memory() {
 
 void test_session_hid_shared_memory() {
     aurora::Session session;
-    check(static_cast<bool>(session.load(make_elf({SegmentFixture{}}))),
+    SegmentFixture segment;
+    const auto& code = aurora::fixtures::hid_demo_code;
+    segment.data.resize(sizeof(code));
+    segment.memory_size = sizeof(code);
+    for (std::size_t i = 0; i < std::size(code); ++i) {
+        put32(segment.data, i * 4, code[i]);
+    }
+    check(static_cast<bool>(session.load(make_elf({segment}))),
           "load program with HID shared page");
     aurora::HidInput input{};
     input.buttons = 1U;
@@ -381,6 +389,21 @@ void test_session_hid_shared_memory() {
     check(session.start(), "start resets HID snapshot");
     check(memory->read32(aurora::Session::hid_shared_memory_base + 0x28, value) && value == 0,
           "restart clears prior HID buttons");
+    check(session.update_hid(input, 78), "publish active touch");
+    auto run = session.run_for(aurora::fixtures::hid_demo_step_count);
+    check(run && run->status == aurora::RunStatus::step_limit_reached,
+          "guest completes first HID read");
+    check(session.get_register(0, value) && value == 1, "guest reads A button");
+    check(session.get_register(2, value) && value == 0x002D007BU,
+          "guest reads packed touch coordinates");
+    check(session.get_register(3, value) && value == 1, "guest sees active touch");
+    input = {};
+    check(session.update_hid(input, 79), "publish released controls");
+    run = session.run_for(aurora::fixtures::hid_demo_step_count);
+    check(run && run->status == aurora::RunStatus::step_limit_reached,
+          "guest completes another HID read without restarting");
+    check(session.get_register(0, value) && value == 0, "guest sees released buttons");
+    check(session.get_register(3, value) && value == 0, "guest sees touch release");
 }
 
 void test_session_stack_and_exit() {
@@ -646,6 +669,8 @@ void test_libctru_program() {
     const std::string expected =
         "ctru: srv init ok\n"
         "ctru: apt init ok\n"
+        "ctru: hid init ok\n"
+        "ctru: hid scan ok\n"
         "ctru: main start\n"
         "ctru: sqrt(2)=1.4142 1/3=0.333333 ok\n"
         "ctru: worker start\n"

@@ -55,6 +55,7 @@ enum class RunStatus {
     process_exited,
     guest_break,
     deadlock,
+    waiting_for_input,
     unsupported_supervisor_call,
     kernel_failure,
 };

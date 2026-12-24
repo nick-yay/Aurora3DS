@@ -620,7 +620,7 @@ bool Session::update_hid(const HidInput& input, std::uint64_t tick) noexcept {
             return false;
         }
     }
-    return true;
+    return kernel_->publish_hid(program_.memory, image);
 }
 
 std::optional<RunResult> Session::run_for(std::size_t max_instructions) noexcept {
@@ -630,7 +630,8 @@ std::optional<RunResult> Session::run_for(std::size_t max_instructions) noexcept
     last_result_ = kernel_->run(program_.memory, max_instructions);
     if (last_result_->status == RunStatus::process_exited) {
         state_ = SessionState::exited;
-    } else if (last_result_->status != RunStatus::step_limit_reached) {
+    } else if (last_result_->status != RunStatus::step_limit_reached &&
+               last_result_->status != RunStatus::waiting_for_input) {
         state_ = SessionState::faulted;
     }
     return last_result_;
