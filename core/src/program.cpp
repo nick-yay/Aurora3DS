@@ -495,6 +495,7 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
         {main_stack_top - main_stack_bytes, main_stack_bytes},
         // libctru reads the shared configuration page during srvInit.
         {0x1FF80000U, 0x1000U},
+        {Session::hid_shared_memory_base, 0x1000U},
         {Kernel::tls_base, Kernel::tls_bytes},
     };
     for (const auto& area : thread_areas) {
@@ -522,6 +523,16 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
         return failure(ProgramLoadStatus::allocation_failed,
                        "could not initialize the shared configuration page");
     }
+    HidSharedMemory initial_hid;
+    initial_hid.reset();
+    const auto& hid_image = initial_hid.image();
+    for (std::size_t i = 0; i < hid_image.size(); ++i) {
+        if (!candidate.memory.write8(Session::hid_shared_memory_base +
+                                         static_cast<std::uint32_t>(i), hid_image[i])) {
+            return failure(ProgramLoadStatus::allocation_failed,
+                           "could not initialize HID shared memory");
+        }
+    }
 
     std::unique_ptr<Kernel> kernel;
     try {
@@ -536,6 +547,7 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
 
     result.memory_size = static_cast<std::size_t>(candidate.memory.mapped_bytes());
     program_ = std::move(candidate);
+    hid_.reset();
     kernel_ = std::move(kernel);
     state_ = SessionState::ready;
     last_result_.reset();
@@ -550,6 +562,14 @@ bool Session::reset_program() noexcept {
     std::uint32_t address = program_.restored_base;
     for (const std::uint8_t byte : program_.restored_data) {
         if (!program_.memory.write8(address++, byte)) {
+            return false;
+        }
+    }
+    hid_.reset();
+    const auto& hid_image = hid_.image();
+    for (std::size_t i = 0; i < hid_image.size(); ++i) {
+        if (!program_.memory.write8(hid_shared_memory_base +
+                                        static_cast<std::uint32_t>(i), hid_image[i])) {
             return false;
         }
     }
@@ -587,6 +607,19 @@ bool Session::stop() noexcept {
         return false;
     }
     state_ = SessionState::stopped;
+    return true;
+}
+
+bool Session::update_hid(const HidInput& input, std::uint64_t tick) noexcept {
+    if (!kernel_) return false;
+    hid_.sample(input, tick);
+    const auto& image = hid_.image();
+    for (std::size_t i = 0; i < image.size(); ++i) {
+        if (!program_.memory.write8(hid_shared_memory_base +
+                                        static_cast<std::uint32_t>(i), image[i])) {
+            return false;
+        }
+    }
     return true;
 }
 

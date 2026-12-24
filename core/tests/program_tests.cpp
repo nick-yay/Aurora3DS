@@ -274,7 +274,7 @@ void test_session_commands_and_failed_load_preservation() {
     check(session.program_counter() == 0x1000, "load initializes PC to entry");
     check(session.memory() != nullptr &&
               session.memory()->mapped_bytes() ==
-                  8192 + aurora::Session::main_stack_bytes + aurora::Kernel::tls_bytes &&
+                  3 * aurora::AddressSpace::page_size + aurora::Session::main_stack_bytes + aurora::Kernel::tls_bytes &&
               loaded.memory_size == session.memory()->mapped_bytes(),
           "loaded session exposes sparse memory view");
 
@@ -357,6 +357,30 @@ void test_stop_restart_preserves_guest_memory() {
     check(static_cast<bool>(session.load(make_elf({segment}))), "reload initial image");
     check(session.memory()->read32(0x1010, value) && value == 0,
           "reload restores zero-initialized BSS");
+}
+
+void test_session_hid_shared_memory() {
+    aurora::Session session;
+    check(static_cast<bool>(session.load(make_elf({SegmentFixture{}}))),
+          "load program with HID shared page");
+    aurora::HidInput input{};
+    input.buttons = 1U;
+    input.circle_x = 80;
+    input.touching = true;
+    input.touch_x = 123;
+    input.touch_y = 45;
+    check(session.update_hid(input, 77), "publish HID sample into guest memory");
+    const auto* memory = session.memory();
+    std::uint32_t value = 0;
+    check(memory && memory->read32(aurora::Session::hid_shared_memory_base + 0x28, value) &&
+              value == ((1U << 28U) | 1U), "guest sees pad and circle direction");
+    check(memory->read32(aurora::Session::hid_shared_memory_base + 0xC8, value) &&
+              value == 0x002D007BU, "guest sees bottom touch coordinates");
+    check(memory->read32(aurora::Session::hid_shared_memory_base, value) && value == 77,
+          "guest sees HID sample tick");
+    check(session.start(), "start resets HID snapshot");
+    check(memory->read32(aurora::Session::hid_shared_memory_base + 0x28, value) && value == 0,
+          "restart clears prior HID buttons");
 }
 
 void test_session_stack_and_exit() {
@@ -675,6 +699,7 @@ int main() {
     test_overlap_detection_and_transactional_output();
     test_session_commands_and_failed_load_preservation();
     test_stop_restart_preserves_guest_memory();
+    test_session_hid_shared_memory();
     test_session_stack_and_exit();
     test_c_program_with_threads();
     test_3dsx_relocations();

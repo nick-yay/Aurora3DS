@@ -2,6 +2,7 @@
 
 #include <aurora/core.hpp>
 #include <aurora/kernel.hpp>
+#include <aurora/hid.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -83,6 +84,7 @@ enum class SessionState {
 // Synchronous session owner. The caller must serialize access from one thread.
 class Session final {
 public:
+    static constexpr std::uint32_t hid_shared_memory_base = 0x1FF81000U;
     // The main thread's stack is a project choice, not a 3DS-defined layout.
     static constexpr std::uint32_t main_stack_top = 0x10000000;
     static constexpr std::uint32_t main_stack_bytes = 32U * 1024U;
@@ -100,6 +102,8 @@ public:
     bool resume() noexcept;
     // Stop does the same without running.
     bool stop() noexcept;
+    // Publishes a PAD/touch snapshot to the guest HID shared-memory page.
+    bool update_hid(const HidInput& input, std::uint64_t tick) noexcept;
 
     // Returns no result unless the session was running. A budget-exhausted
     // result leaves it running, a guest exit moves it to exited, and any other
@@ -122,6 +126,7 @@ private:
     std::unique_ptr<Kernel> kernel_;  // Set once a program is loaded.
     SessionState state_ = SessionState::empty;
     std::optional<RunResult> last_result_;
+    HidSharedMemory hid_;
 };
 
 }  // namespace aurora

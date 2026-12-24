@@ -26,6 +26,7 @@ constexpr std::size_t kElfCodeOffset = 0x100;
 constexpr std::size_t kThreadsDemoBudget = 100000;
 constexpr std::size_t kCtruDemoBudget = 5000000;
 
+
 std::string hex(std::uint32_t value) {
     std::ostringstream output;
     output << "0x" << std::uppercase << std::hex
@@ -312,4 +313,44 @@ Java_com_aurora3ds_diagnostic_MainActivity_nativeRunCtruDemo(
                                 std::begin(aurora::fixtures::ctru_demo_3dsx),
                                 std::end(aurora::fixtures::ctru_demo_3dsx),
                                 kCtruDemoBudget);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_aurora3ds_diagnostic_MainActivity_nativeSetButton(
+    JNIEnv*, jobject, jint button_index, jboolean pressed) {
+    if (button_index < 0 || button_index >= 12) return -1;
+    // Activity input callbacks run on the UI thread, which owns this session.
+    static aurora::Session session;
+    static aurora::HidInput input;
+    static std::uint64_t tick = 0;
+    try {
+        if (session.state() != aurora::SessionState::running) {
+            auto elf = make_elf_fixture();
+            elf.resize(kElfCodeOffset + 16);
+            write_u32(elf, 68, 16);
+            write_u32(elf, 72, 16);
+            write_u32(elf, kElfCodeOffset, 0xE59F1004);      // LDR r1, [pc, #4]
+            write_u32(elf, kElfCodeOffset + 4, 0xE5910000);  // LDR r0, [r1]
+            write_u32(elf, kElfCodeOffset + 8, 0xEAFFFFFC);  // B to entry
+            write_u32(elf, kElfCodeOffset + 12,
+                      aurora::Session::hid_shared_memory_base + 0x1C);
+            if (!session.load(elf) || !session.start()) return -1;
+            input = {};
+            tick = 0;
+        }
+        const auto bit = std::uint32_t{1} << button_index;
+        if (pressed) {
+            input.buttons |= bit;
+        } else {
+            input.buttons &= ~bit;
+        }
+        if (!session.update_hid(input, tick++)) return -1;
+        const auto result = session.run_for(3);
+        std::uint32_t buttons = 0;
+        if (!result || result->status != aurora::RunStatus::step_limit_reached ||
+            !session.get_register(0, buttons)) return -1;
+        return static_cast<jint>(buttons);
+    } catch (...) {
+        return -1;
+    }
 }

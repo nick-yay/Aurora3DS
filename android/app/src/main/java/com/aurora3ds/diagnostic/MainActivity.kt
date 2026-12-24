@@ -187,7 +187,7 @@ class MainActivity : Activity() {
         card.addView(sectionTitle("CONTROLES TÁTEIS"))
         card.addView(
             text(
-                "Demonstração de toque; estes comandos ainda não alimentam o núcleo.",
+                "Controles enviados ao estado HID nativo; o fixture atual não os consome.",
                 14,
                 color(R.color.text_secondary)
             ),
@@ -200,10 +200,10 @@ class MainActivity : Activity() {
             useDefaultMargins = false
             alignmentMode = GridLayout.ALIGN_BOUNDS
         }
-        addDirection(dpad, "↑", "Cima", 0, 1)
-        addDirection(dpad, "←", "Esquerda", 1, 0)
-        addDirection(dpad, "→", "Direita", 1, 2)
-        addDirection(dpad, "↓", "Baixo", 2, 1)
+        addDirection(dpad, "↑", "Cima", 6, 0, 1)
+        addDirection(dpad, "←", "Esquerda", 5, 1, 0)
+        addDirection(dpad, "→", "Direita", 4, 1, 2)
+        addDirection(dpad, "↓", "Baixo", 7, 2, 1)
         card.addView(dpad, centeredParams(top = 14))
 
         val actionButtons = LinearLayout(this).apply {
@@ -211,11 +211,11 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
         }
         actionButtons.addView(
-            controllerButton("A", "Botão A"),
+            controllerButton("A", "Botão A", 0),
             LinearLayout.LayoutParams(dp(64), dp(48)).apply { marginEnd = dp(8) }
         )
         actionButtons.addView(
-            controllerButton("B", "Botão B"),
+            controllerButton("B", "Botão B", 1),
             LinearLayout.LayoutParams(dp(64), dp(48))
         )
         card.addView(actionButtons, centeredParams(top = 8))
@@ -231,7 +231,9 @@ class MainActivity : Activity() {
         card.addView(controllerStatus, marginParams(top = 12))
     }
 
-    private fun addDirection(grid: GridLayout, glyph: String, name: String, row: Int, column: Int) {
+    private fun addDirection(
+        grid: GridLayout, glyph: String, name: String, buttonIndex: Int, row: Int, column: Int
+    ) {
         val params = GridLayout.LayoutParams(
             GridLayout.spec(row),
             GridLayout.spec(column)
@@ -240,23 +242,34 @@ class MainActivity : Activity() {
             height = dp(48)
             setMargins(dp(3), dp(3), dp(3), dp(3))
         }
-        grid.addView(controllerButton(glyph, name), params)
+        grid.addView(controllerButton(glyph, name, buttonIndex), params)
     }
 
-    private fun controllerButton(label: String, name: String): Button {
+    private fun controllerButton(label: String, name: String, buttonIndex: Int): Button {
         return button(label, false).apply {
             contentDescription = name
             setOnClickListener {
-                controllerStatus.text = "Toque de demonstração: $name."
+                showGuestButtons(buttonIndex, true)
+                showGuestButtons(buttonIndex, false)
             }
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> controllerStatus.text = "Pressionado: $name."
+                    MotionEvent.ACTION_DOWN -> showGuestButtons(buttonIndex, true)
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                        controllerStatus.text = "Toque recebido: $name."
+                        showGuestButtons(buttonIndex, false)
+                    else -> return@setOnTouchListener false
                 }
-                false
+                true
             }
+        }
+    }
+
+    private fun showGuestButtons(buttonIndex: Int, pressed: Boolean) {
+        val buttons = if (nativeAvailable) nativeSetButton(buttonIndex, pressed) else -1
+        controllerStatus.text = if (buttons < 0) {
+            "Diagnóstico de entrada indisponível."
+        } else {
+            "Botões lidos pelo programa: 0x" + buttons.toString(16).uppercase()
         }
     }
 
@@ -404,6 +417,7 @@ class MainActivity : Activity() {
     private external fun nativeRunElfDiagnostic(): String
     private external fun nativeRunThreadsDemo(): String
     private external fun nativeRunCtruDemo(): String
+    private external fun nativeSetButton(buttonIndex: Int, pressed: Boolean): Int
 }
 
 private class ScreenPlaceholder(
