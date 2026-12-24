@@ -493,6 +493,8 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
         std::uint32_t size;
     } thread_areas[] = {
         {main_stack_top - main_stack_bytes, main_stack_bytes},
+        // libctru reads the shared configuration page during srvInit.
+        {0x1FF80000U, 0x1000U},
         {Kernel::tls_base, Kernel::tls_bytes},
     };
     for (const auto& area : thread_areas) {
@@ -512,6 +514,13 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
             return failure(ProgramLoadStatus::memory_limit_exceeded,
                            "no address space left for the main stack or thread-local storage");
         }
+    }
+    // Select the modern srv: startup path. Other shared configuration fields
+    // remain zero until their guest-visible semantics are implemented.
+    if (!candidate.memory.write8(0x1FF80002U, 0x39U) ||
+        !candidate.memory.protect(0x1FF80000U, 0x1000U, Permission::read)) {
+        return failure(ProgramLoadStatus::allocation_failed,
+                       "could not initialize the shared configuration page");
     }
 
     std::unique_ptr<Kernel> kernel;
