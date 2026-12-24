@@ -126,3 +126,10 @@ nesta etapa. O endpoint APT ainda não permite inicializar libctru.
 Foram adicionados um gerador de snapshots HID para botões, circle pad e toque e um arquivo virtual somente leitura em memória. O HID ainda não está mapeado no guest, não sinaliza eventos e exige sincronização externa entre threads. O arquivo é um mapa plano: não valida hierarquia de diretórios, não interpreta RomFS e não implementa FS:USER. Ambos têm testes próprios; sua existência não implica suporte aos serviços ou a jogos. Um teste adicional exercita contenção do mutex APT por duas sessões.
 
 Os novos alvos compilaram para Android arm64; a execução no Redmi depende de reconectar o ADB.
+
+
+## HID por IPC e diagnóstico de toque
+
+O fixture `.3dsx` inicializa HID pela libctru, lê o estado neutro e encerra liberando o mapeamento. O teste do kernel cobre espera suspensa, publicação de uma amostra e retomada. Dos 64 MiB de backing, 32 KiB ficam reservados aos oito mapas HID para que a alocação dos heaps da libctru deixe espaço para o serviço.
+
+O ELF de diagnóstico do Android lê botões e toque da tela inferior. A compilação e a suíte nativa rodaram no ambiente de desenvolvimento e no CI. A interação física no Redmi continua pendente porque o ADB não listou o aparelho.

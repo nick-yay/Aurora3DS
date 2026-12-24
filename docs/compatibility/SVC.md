@@ -24,7 +24,7 @@ Números, registradores e códigos de erro conferidos no 3dbrew e no libctru. "V
 | 0x2D | ConnectToPort | Implementado, pendente validação | Só abre `srv:` |
 | 0x32 | SendSyncRequest | Implementado | Envelope IPC e comandos documentados de `srv:`, APT e HID. Consulte [IPC.md](IPC.md) |
 | 0x38 | GetResourceLimit | Validado | Só o processo atual |
-| 0x39 | GetResourceLimitLimitValues | Validado | Só COMMIT, com o limite de 64 MiB do emulador, não o do 3DS |
+| 0x39 | GetResourceLimitLimitValues | Validado | Só COMMIT. Dos 64 MiB do emulador, 32 KiB ficam reservados aos mapas HID |
 | 0x3A | GetResourceLimitCurrentValues | Validado | Só COMMIT, igual à memória mapeada |
 | 0x3C | Break | Validado | Para a sessão com `guest_break` |
 | 0x3D | OutputDebugString | Validado | Guarda até 4096 bytes por execução |
