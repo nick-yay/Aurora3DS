@@ -169,7 +169,13 @@ class MainActivity : Activity() {
         )
         card.addView(
             button("Executar programa em C (threads)", false).apply {
-                setOnClickListener { runThreadsDemo() }
+                setOnClickListener { runCProgram { nativeRunThreadsDemo() } }
+            },
+            marginParams(top = 8)
+        )
+        card.addView(
+            button("Executar .3dsx (libctru)", false).apply {
+                setOnClickListener { runCProgram { nativeRunCtruDemo() } }
             },
             marginParams(top = 8)
         )
@@ -292,13 +298,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun runThreadsDemo() {
+    private fun runCProgram(run: () -> String) {
         if (!nativeAvailable) {
             diagnosticStatus.text = "Diagnóstico nativo indisponível neste build."
             return
         }
         diagnosticStatus.text = try {
-            nativeRunThreadsDemo()
+            run()
         } catch (error: UnsatisfiedLinkError) {
             "Falha ao chamar o programa em C: " + error.message
         }
@@ -397,6 +403,7 @@ class MainActivity : Activity() {
     private external fun nativeRunDiagnostic(): String
     private external fun nativeRunElfDiagnostic(): String
     private external fun nativeRunThreadsDemo(): String
+    private external fun nativeRunCtruDemo(): String
 }
 
 private class ScreenPlaceholder(

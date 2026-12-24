@@ -34,6 +34,7 @@ enum class ProgramLoadStatus {
     overlapping_segments,
     no_load_segments,
     entry_not_executable,
+    invalid_relocation,
     allocation_failed,
 };
 
@@ -42,6 +43,10 @@ struct ProgramImage {
 
     AddressSpace memory;
     std::uint32_t entry_point = 0;
+    // Writable memory that the session restores before each run. Only 3DSX
+    // images use it: their C runtime expects freshly loaded data.
+    std::uint32_t restored_base = 0;
+    std::vector<std::uint8_t> restored_data;
 };
 
 struct ProgramLoadResult {
@@ -60,6 +65,11 @@ struct ProgramLoadResult {
 ProgramLoadResult load_elf32_arm(const std::vector<std::uint8_t>& bytes,
                                  ProgramImage& out);
 
+// Loads a 3DSX image at its fixed base with the same `out` guarantee. Trailing
+// bytes, such as an SMDH icon or a RomFS, are ignored.
+ProgramLoadResult load_3dsx(const std::vector<std::uint8_t>& bytes,
+                            ProgramImage& out);
+
 enum class SessionState {
     empty,
     ready,
@@ -77,17 +87,18 @@ public:
     static constexpr std::uint32_t main_stack_top = 0x10000000;
     static constexpr std::uint32_t main_stack_bytes = 32U * 1024U;
 
-    // Maps the ELF, the main stack, and thread-local storage. A failure,
+    // Accepts an ELF or a 3DSX, chosen by its magic.
+    // Maps the program, the main stack, and thread-local storage. A failure,
     // including overlaps between them, keeps the previously loaded program.
     ProgramLoadResult load(const std::vector<std::uint8_t>& bytes);
 
     // Start (also from stopped/faulted/exited) recreates the kernel state and
-    // clears the last result, retaining current guest memory. Reload the ELF to
-    // restore its initial memory.
+    // clears the last result. An ELF keeps its current guest memory until it is
+    // reloaded; a 3DSX gets its initial data back.
     bool start() noexcept;
     bool pause() noexcept;
     bool resume() noexcept;
-    // Stop does the same without running, and also retains loaded/written guest memory.
+    // Stop does the same without running.
     bool stop() noexcept;
 
     // Returns no result unless the session was running. A budget-exhausted
@@ -105,6 +116,8 @@ public:
     const AddressSpace* memory() const noexcept;
 
 private:
+    bool reset_program() noexcept;
+
     ProgramImage program_;
     std::unique_ptr<Kernel> kernel_;  // Set once a program is loaded.
     SessionState state_ = SessionState::empty;

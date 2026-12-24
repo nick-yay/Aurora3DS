@@ -1,5 +1,6 @@
 #include <aurora/program.hpp>
 
+#include "ctru_demo_3dsx.hpp"
 #include "threads_demo_elf.hpp"
 
 #include <algorithm>
@@ -407,7 +408,7 @@ struct DemoRun {
 
 DemoRun run_to_stop(aurora::Session& session, std::size_t budget) {
     DemoRun run;
-    while (session.state() == aurora::SessionState::running && run.steps < 100000) {
+    while (session.state() == aurora::SessionState::running && run.steps < 5000000) {
         const auto result = session.run_for(budget);
         check(result.has_value(), "running session returns a result");
         run.last = *result;
@@ -463,6 +464,207 @@ void test_c_program_with_threads() {
     }
 }
 
+constexpr std::uint32_t k3dsxBase = 0x00100000;
+
+struct RelocationFixture {
+    std::uint16_t skip;
+    std::uint16_t patch;
+};
+
+struct Segment3dsxFixture {
+    std::vector<std::uint32_t> words;
+    std::vector<RelocationFixture> absolute;
+    std::vector<RelocationFixture> relative;
+};
+
+Bytes make_3dsx(const std::vector<Segment3dsxFixture>& segments, std::uint32_t bss = 0,
+                std::uint16_t header_size = 32) {
+    Bytes bytes(header_size + 24U, 0);
+    const auto append32 = [&bytes](std::uint32_t value) {
+        bytes.resize(bytes.size() + 4);
+        put32(bytes, bytes.size() - 4, value);
+    };
+    put32(bytes, 0, 0x58534433U);
+    put16(bytes, 4, header_size);
+    put16(bytes, 6, 8);
+    put32(bytes, 28, bss);
+    for (std::size_t index = 0; index < 3; ++index) {
+        const Segment3dsxFixture& segment = segments[index];
+        put32(bytes, 16 + 4 * index,
+              static_cast<std::uint32_t>(4 * segment.words.size()) + (index == 2 ? bss : 0));
+        put32(bytes, header_size + 8 * index,
+              static_cast<std::uint32_t>(segment.absolute.size()));
+        put32(bytes, header_size + 8 * index + 4,
+              static_cast<std::uint32_t>(segment.relative.size()));
+        for (const std::uint32_t word : segment.words) {
+            append32(word);
+        }
+    }
+    for (const Segment3dsxFixture& segment : segments) {
+        for (const auto* table : {&segment.absolute, &segment.relative}) {
+            for (const RelocationFixture& entry : *table) {
+                append32(entry.skip | (static_cast<std::uint32_t>(entry.patch) << 16U));
+            }
+        }
+    }
+    return bytes;
+}
+
+void test_3dsx_relocations() {
+    const std::vector<Segment3dsxFixture> segments{
+        {{7, 0x1000, 8, 0x2004}, {{1, 1}, {1, 1}}, {}},
+        {{0, 0x10000000, 0x3000}, {{2, 1}}, {{0, 2}}},
+        {{5, 0}, {{1, 1}}, {}},
+    };
+    for (const std::uint16_t header_size : {std::uint16_t{32}, std::uint16_t{44}}) {
+        Bytes bytes = make_3dsx(segments, 8, header_size);
+        bytes.push_back(0xFF);  // Trailing data is allowed.
+        aurora::ProgramImage image;
+        const aurora::ProgramLoadResult result = aurora::load_3dsx(bytes, image);
+        check(static_cast<bool>(result) && result.entry_point == k3dsxBase &&
+                  result.memory_size == 0x3000,
+              "3DSX loads at its base");
+        const auto word = [&image](std::uint32_t offset) {
+            std::uint32_t value = 0;
+            check(image.memory.read32(k3dsxBase + offset, value).success, "read 3DSX word");
+            return value;
+        };
+        check(word(0) == 7 && word(4) == k3dsxBase + 0x1000 && word(8) == 8 &&
+                  word(12) == k3dsxBase + 0x2004,
+              "absolute relocations skip and patch words");
+        check(word(0x1000) == 0xFFFFF000U && word(0x1004) == 0x7FFFEFFCU &&
+                  word(0x1008) == k3dsxBase + 0x3000,
+              "relative relocations and the end address");
+        check(word(0x2000) == 5 && word(0x2004) == k3dsxBase && word(0x2008) == 0,
+              "data and BSS");
+        std::uint32_t code = 0;
+        check(image.memory.fetch32(k3dsxBase, code).success &&
+                  !image.memory.write32(k3dsxBase, 0).success &&
+                  !image.memory.write32(k3dsxBase + 0x1000, 0).success &&
+                  image.memory.write32(k3dsxBase + 0x2000, 0).success &&
+                  !image.memory.fetch32(k3dsxBase + 0x2000, code).success,
+              "3DSX segment permissions");
+    }
+}
+
+void test_rejects_invalid_3dsx() {
+    using Status = aurora::ProgramLoadStatus;
+    aurora::ProgramImage image;
+    const auto rejects = [&image](const Bytes& bytes, Status status, const char* message) {
+        check(aurora::load_3dsx(bytes, image).status == status &&
+                  image.memory.mapped_bytes() == 0,
+              message);
+    };
+    const auto patched = [](Bytes bytes, std::size_t offset, std::uint32_t value) {
+        put32(bytes, offset, value);
+        return bytes;
+    };
+    const Bytes valid = make_3dsx({{{0x1000}, {{0, 1}}, {}}, {}, {{1}, {}, {}}}, 4);
+    for (std::size_t size = 0; size < valid.size(); ++size) {
+        rejects(Bytes(valid.begin(), valid.begin() + static_cast<std::ptrdiff_t>(size)),
+                Status::truncated_input, "every truncation is rejected");
+    }
+    rejects(patched(valid, 0, 0), Status::bad_magic, "bad 3DSX magic");
+    rejects(patched(valid, 4, 0x0008001FU), Status::invalid_header, "short header size");
+    rejects(patched(valid, 4, 0x000C0020U), Status::invalid_header, "relocation header size");
+    rejects(patched(valid, 8, 1), Status::invalid_header, "unknown version");
+    rejects(patched(valid, 16, 0), Status::invalid_load_segment, "no code");
+    rejects(patched(valid, 28, 9), Status::invalid_load_segment, "BSS larger than data");
+    rejects(patched(valid, 20, 0xFFFFFFFFU), Status::memory_limit_exceeded, "huge segment");
+    rejects(patched(valid, 32, 0xFFFFFFFFU), Status::truncated_input, "huge table");
+
+    rejects(make_3dsx({{{0}, {{0, 2}}, {}}, {}, {}}), Status::invalid_relocation,
+            "patch past the segment");
+    rejects(make_3dsx({{{0}, {}, {}}, {}, {{0}, {{1, 1}}, {}}}, 4),
+            Status::invalid_relocation, "patch inside the BSS");
+    rejects(make_3dsx({{{0x10000000}, {{0, 1}}, {}}, {}, {}}), Status::invalid_relocation,
+            "absolute relocation subtype");
+    rejects(make_3dsx({{{0x20000000}, {}, {{0, 1}}}, {}, {}}), Status::invalid_relocation,
+            "relative relocation subtype");
+    rejects(make_3dsx({{{0x1004}, {{0, 1}}, {}}, {}, {}}), Status::invalid_relocation,
+            "target past the program");
+    rejects(make_3dsx({{{0}, {}, {}}, {{}, {{0, 0}}, {}}, {}}), Status::invalid_relocation,
+            "relocation of an empty segment");
+}
+
+void test_3dsx_restart_restores_data() {
+    const Bytes bytes = make_3dsx({
+        {{0xE59F0004U,    // LDR r0, [pc, #4]
+          0xE5800000U,    // STR r0, [r0]
+          0xEF000003U,    // SVC 0x03 (ExitProcess)
+          0x1000U},
+         {{3, 1}},
+         {}},
+        {},
+        {{5}, {}, {}},
+    });
+    constexpr std::uint32_t data = k3dsxBase + 0x1000;
+    aurora::Session session;
+    check(static_cast<bool>(session.load(bytes)), "session loads a 3DSX");
+    for (const bool stop : {false, true}) {
+        std::uint32_t value = 0;
+        check(session.start() && session.memory()->read32(data, value) && value == 5,
+              "start restores the data segment");
+        const auto result = session.run_for(10);
+        check(result && result->status == aurora::RunStatus::process_exited &&
+                  session.memory()->read32(data, value) && value == data,
+              "3DSX program writes its data");
+        if (stop) {
+            check(session.stop() && session.memory()->read32(data, value) && value == 5,
+                  "stop restores the data segment");
+        }
+    }
+}
+
+void test_libctru_program() {
+    const Bytes bytes(std::begin(aurora::fixtures::ctru_demo_3dsx),
+                      std::end(aurora::fixtures::ctru_demo_3dsx));
+    const std::string expected =
+        "ctru: main start\n"
+        "ctru: sqrt(2)=1.4142 1/3=0.333333 ok\n"
+        "ctru: worker start\n"
+        "ctru: main saw worker\n"
+        "ctru: total=44\n"
+        "ctru: all ok\n";
+
+    aurora::Session session;
+    const aurora::ProgramLoadResult loaded = session.load(bytes);
+    check(static_cast<bool>(loaded) && session.start(), "load libctru program");
+    const DemoRun whole = run_to_stop(session, 1000);
+    if (session.debug_output() != expected ||
+        session.state() != aurora::SessionState::exited) {
+        std::cerr << "status " << static_cast<int>(whole.last.status) << " at 0x" << std::hex
+                  << whole.last.address << " (0x" << whole.last.instruction << ") after "
+                  << std::dec << whole.steps << " steps\n" << session.debug_output();
+    }
+    check(session.debug_output() == expected, "libctru program messages");
+    check(session.state() == aurora::SessionState::exited, "libctru program exits cleanly");
+    check(session.memory()->mapped_bytes() == loaded.memory_size,
+          "libctru releases its heaps on exit");
+
+    check(session.start(), "restart libctru program");
+    const DemoRun split = run_to_stop(session, 1);
+    check(session.debug_output() == expected && split.steps == whole.steps,
+          "a restarted libctru program gives the same result with small budgets");
+
+    for (const bool reload : {false, true}) {
+        check(session.start(), "start before interruption");
+        while (session.debug_output().find("worker start") == std::string::npos) {
+            check(session.run_for(1).has_value() &&
+                      session.state() == aurora::SessionState::running,
+                  "reach the libctru worker");
+        }
+        check(reload ? static_cast<bool>(session.load(bytes)) : session.stop(),
+              "interrupt the libctru program");
+        check(session.memory()->mapped_bytes() == loaded.memory_size,
+              "interruption releases the heaps");
+        check(session.start(), "start after interruption");
+        const DemoRun again = run_to_stop(session, 1000);
+        check(session.debug_output() == expected && again.steps == whole.steps,
+              "interruption leaves no libctru state behind");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -473,6 +675,10 @@ int main() {
     test_stop_restart_preserves_guest_memory();
     test_session_stack_and_exit();
     test_c_program_with_threads();
+    test_3dsx_relocations();
+    test_rejects_invalid_3dsx();
+    test_3dsx_restart_restores_data();
+    test_libctru_program();
     std::cout << "All aurora program tests passed.\n";
     return EXIT_SUCCESS;
 }

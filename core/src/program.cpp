@@ -1,6 +1,7 @@
 #include <aurora/program.hpp>
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <map>
 #include <new>
@@ -13,6 +14,10 @@ namespace {
 
 constexpr std::size_t kElfHeaderSize = 52;
 constexpr std::size_t kProgramHeaderSize = 32;
+constexpr std::uint32_t k3dsxMagic = 0x58534433;  // "3DSX"
+constexpr std::size_t k3dsxHeaderSize = 32;
+constexpr std::size_t k3dsxRelocationHeaderSize = 8;
+constexpr std::uint32_t k3dsxBase = 0x00100000;
 constexpr std::uint32_t kPtLoad = 1;
 constexpr std::uint32_t kPtDynamic = 2;
 constexpr std::uint32_t kPtInterp = 3;
@@ -306,9 +311,179 @@ ProgramLoadResult load_elf32_arm(const std::vector<std::uint8_t>& bytes,
     }
 }
 
+ProgramLoadResult load_3dsx(const std::vector<std::uint8_t>& bytes,
+                            ProgramImage& out) {
+    if (bytes.size() > kMaxElfFileBytes) {
+        return failure(ProgramLoadStatus::input_too_large,
+                       "3DSX input exceeds the 64 MiB file limit");
+    }
+    if (bytes.size() < k3dsxHeaderSize) {
+        return failure(ProgramLoadStatus::truncated_input,
+                       "3DSX header is truncated");
+    }
+    if (read_u32(bytes, 0) != k3dsxMagic) {
+        return failure(ProgramLoadStatus::bad_magic, "3DSX magic is missing");
+    }
+    const std::uint16_t header_size = read_u16(bytes, 4);
+    if (header_size < k3dsxHeaderSize ||
+        read_u16(bytes, 6) != k3dsxRelocationHeaderSize ||
+        read_u32(bytes, 8) != 0 || read_u32(bytes, 12) != 0) {
+        return failure(ProgramLoadStatus::invalid_header,
+                       "3DSX header sizes, version, or flags are unsupported");
+    }
+
+    struct Segment {
+        std::uint32_t memory_size;
+        std::uint32_t file_size;
+        Permission permissions;
+        std::uint32_t base;
+        std::uint64_t mapped_size;
+        std::array<std::uint32_t, 2> relocations;  // Absolute, then relative.
+    };
+    const std::uint32_t code_size = read_u32(bytes, 16);
+    const std::uint32_t rodata_size = read_u32(bytes, 20);
+    const std::uint32_t data_size = read_u32(bytes, 24);
+    const std::uint32_t bss_size = read_u32(bytes, 28);
+    if (code_size < 4 || bss_size > data_size) {
+        return failure(ProgramLoadStatus::invalid_load_segment,
+                       "3DSX has no code or its BSS exceeds the data segment");
+    }
+    std::array<Segment, 3> segments{{
+        {code_size, code_size, Permission::read | Permission::execute, 0, 0, {}},
+        {rodata_size, rodata_size, Permission::read, 0, 0, {}},
+        {data_size, data_size - bss_size, Permission::read | Permission::write, 0, 0, {}},
+    }};
+
+    std::uint64_t total_memory = 0;
+    for (Segment& segment : segments) {
+        segment.base = static_cast<std::uint32_t>(k3dsxBase + total_memory);
+        segment.mapped_size =
+            (std::uint64_t{segment.memory_size} + AddressSpace::page_size - 1U) /
+            AddressSpace::page_size * AddressSpace::page_size;
+        total_memory += segment.mapped_size;
+        if (total_memory > kMaxProgramMemoryBytes) {
+            return failure(ProgramLoadStatus::memory_limit_exceeded,
+                           "3DSX segments exceed the 64 MiB memory budget");
+        }
+    }
+
+    std::uint64_t segment_offset =
+        header_size + segments.size() * k3dsxRelocationHeaderSize;
+    if (segment_offset > bytes.size()) {
+        return failure(ProgramLoadStatus::truncated_input,
+                       "3DSX relocation headers are truncated");
+    }
+    std::uint64_t relocation_offset = segment_offset;
+    std::uint64_t relocation_count = 0;
+    for (std::size_t index = 0; index < segments.size(); ++index) {
+        Segment& segment = segments[index];
+        const std::size_t header = header_size + index * k3dsxRelocationHeaderSize;
+        segment.relocations = {read_u32(bytes, header), read_u32(bytes, header + 4)};
+        relocation_count += std::uint64_t{segment.relocations[0]} + segment.relocations[1];
+        relocation_offset += segment.file_size;
+    }
+    if (!range_fits(relocation_offset, relocation_count * 4U, bytes.size())) {
+        return failure(ProgramLoadStatus::truncated_input,
+                       "3DSX segments or relocation tables are truncated");
+    }
+
+    try {
+        ProgramImage candidate;
+        candidate.entry_point = k3dsxBase;
+        for (const Segment& segment : segments) {
+            if (segment.memory_size == 0) {
+                if (segment.relocations[0] != 0 || segment.relocations[1] != 0) {
+                    return failure(ProgramLoadStatus::invalid_relocation,
+                                   "3DSX relocates an empty segment");
+                }
+                continue;
+            }
+
+            const auto file_begin =
+                bytes.begin() + static_cast<std::ptrdiff_t>(segment_offset);
+            std::vector<std::uint8_t> contents(
+                file_begin, file_begin + static_cast<std::ptrdiff_t>(segment.file_size));
+            segment_offset += segment.file_size;
+            contents.resize(static_cast<std::size_t>(segment.mapped_size));
+
+            // Each table restarts at the beginning of the segment and lists how
+            // many words to skip and then how many to patch.
+            for (std::size_t kind = 0; kind < segment.relocations.size(); ++kind) {
+                const bool relative = kind == 1;
+                std::uint64_t word = 0;
+                for (std::uint32_t entry = 0; entry < segment.relocations[kind]; ++entry) {
+                    const auto table = static_cast<std::size_t>(relocation_offset);
+                    word += read_u16(bytes, table);
+                    const std::uint64_t end = word + read_u16(bytes, table + 2);
+                    relocation_offset += 4;
+                    if (end > word && end * 4U > segment.file_size) {
+                        return failure(ProgramLoadStatus::invalid_relocation,
+                                       "3DSX relocation is outside its segment");
+                    }
+                    for (; word < end; ++word) {
+                        const auto offset = static_cast<std::size_t>(word * 4U);
+                        const std::uint32_t original = read_u32(contents, offset);
+                        const std::uint32_t target = original & 0x0FFFFFFFU;
+                        const std::uint32_t subtype = original >> 28U;
+                        if (target > total_memory || subtype > (relative ? 1U : 0U)) {
+                            return failure(ProgramLoadStatus::invalid_relocation,
+                                           "3DSX relocation has a bad target or type");
+                        }
+                        std::uint32_t value = k3dsxBase + target;
+                        if (relative) {
+                            value -= segment.base + static_cast<std::uint32_t>(offset);
+                            if (subtype == 1) {
+                                value &= 0x7FFFFFFFU;  // R_ARM_PREL31
+                            }
+                        }
+                        for (std::size_t byte = 0; byte < 4; ++byte) {
+                            contents[offset + byte] =
+                                static_cast<std::uint8_t>(value >> (8U * byte));
+                        }
+                    }
+                }
+            }
+
+            const AddressSpaceStatus mapped = candidate.memory.map(
+                segment.base, segment.mapped_size, Permission::write);
+            if (!mapped) {
+                return mapped.error.reason == AddressSpaceErrorReason::allocation_failure
+                           ? failure(ProgramLoadStatus::allocation_failed,
+                                     "not enough memory to map 3DSX segments")
+                           : failure(ProgramLoadStatus::memory_limit_exceeded,
+                                     "3DSX segments exceed address-space limits");
+            }
+            for (std::size_t byte = 0; byte < segment.file_size; ++byte) {
+                candidate.memory.write8(segment.base + static_cast<std::uint32_t>(byte),
+                                        contents[byte]);
+            }
+            if (!candidate.memory.protect(segment.base, segment.mapped_size,
+                                          segment.permissions)) {
+                return failure(ProgramLoadStatus::invalid_load_segment,
+                               "3DSX segment permissions could not be applied");
+            }
+            if (segment.permissions == (Permission::read | Permission::write)) {
+                candidate.restored_base = segment.base;
+                candidate.restored_data = std::move(contents);
+            }
+        }
+
+        ProgramLoadResult result{ProgramLoadStatus::success, "3DSX program loaded",
+                                 candidate.entry_point,
+                                 static_cast<std::size_t>(candidate.memory.mapped_bytes())};
+        out = std::move(candidate);
+        return result;
+    } catch (const std::bad_alloc&) {
+        return failure(ProgramLoadStatus::allocation_failed,
+                       "not enough memory to load the 3DSX image");
+    }
+}
+
 ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
     ProgramImage candidate;
-    ProgramLoadResult result = load_elf32_arm(bytes, candidate);
+    const bool is_3dsx = bytes.size() >= 4 && read_u32(bytes, 0) == k3dsxMagic;
+    ProgramLoadResult result = is_3dsx ? load_3dsx(bytes, candidate)
+                                       : load_elf32_arm(bytes, candidate);
     if (!result) {
         return result;
     }
@@ -358,13 +533,26 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
     return result;
 }
 
-bool Session::start() noexcept {
-    if (!kernel_ || state_ == SessionState::running ||
-        state_ == SessionState::paused ||
+bool Session::reset_program() noexcept {
+    if (!kernel_ ||
         !kernel_->reset(program_.memory, program_.entry_point, main_stack_top)) {
         return false;
     }
+    std::uint32_t address = program_.restored_base;
+    for (const std::uint8_t byte : program_.restored_data) {
+        if (!program_.memory.write8(address++, byte)) {
+            return false;
+        }
+    }
     last_result_.reset();
+    return true;
+}
+
+bool Session::start() noexcept {
+    if (state_ == SessionState::running || state_ == SessionState::paused ||
+        !reset_program()) {
+        return false;
+    }
     state_ = SessionState::running;
     return true;
 }
@@ -386,11 +574,9 @@ bool Session::resume() noexcept {
 }
 
 bool Session::stop() noexcept {
-    if (!kernel_ ||
-        !kernel_->reset(program_.memory, program_.entry_point, main_stack_top)) {
+    if (!reset_program()) {
         return false;
     }
-    last_result_.reset();
     state_ = SessionState::stopped;
     return true;
 }

@@ -3,6 +3,7 @@
 #include <aurora/core.hpp>
 #include <aurora/program.hpp>
 
+#include "ctru_demo_3dsx.hpp"
 #include "threads_demo_elf.hpp"
 
 #include <cstdint>
@@ -23,6 +24,7 @@ constexpr std::uint32_t kExpectedProgramCounter = 8;
 constexpr std::uint32_t kElfExpectedProgramCounter = 0x1008;
 constexpr std::size_t kElfCodeOffset = 0x100;
 constexpr std::size_t kThreadsDemoBudget = 100000;
+constexpr std::size_t kCtruDemoBudget = 5000000;
 
 std::string hex(std::uint32_t value) {
     std::ostringstream output;
@@ -221,18 +223,16 @@ std::string describe_stop(const aurora::RunResult& result) {
     return "motivo desconhecido";
 }
 
-std::string run_threads_demo() {
+std::string run_program(const std::vector<std::uint8_t>& program, std::size_t budget) {
     aurora::Session session;
-    const aurora::ProgramLoadResult loaded = session.load(
-        {std::begin(aurora::fixtures::threads_demo_elf),
-         std::end(aurora::fixtures::threads_demo_elf)});
+    const aurora::ProgramLoadResult loaded = session.load(program);
     if (!loaded) {
         return "Falha ao carregar o programa em C: " + loaded.diagnostic;
     }
     if (!session.start()) {
         return "Não foi possível iniciar o programa em C.";
     }
-    const std::optional<aurora::RunResult> result = session.run_for(kThreadsDemoBudget);
+    const std::optional<aurora::RunResult> result = session.run_for(budget);
     if (!result) {
         return "O programa em C não retornou resultado.";
     }
@@ -242,6 +242,20 @@ std::string run_threads_demo() {
             << "Instruções executadas: " << result->steps_executed << '\n'
             << "Parada: " << describe_stop(*result) << '.';
     return message.str();
+}
+
+jstring run_program_for_java(JNIEnv* environment, const std::uint8_t* begin,
+                             const std::uint8_t* end, std::size_t budget) {
+    try {
+        return to_java_string(environment, run_program({begin, end}, budget));
+    } catch (const std::exception& error) {
+        return to_java_string(
+            environment,
+            std::string("ExceÃ§Ã£o ao executar o programa em C: ") + error.what());
+    } catch (...) {
+        return to_java_string(
+            environment, "Falha inesperada ao executar o programa em C.");
+    }
 }
 
 }  // namespace
@@ -284,14 +298,18 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_aurora3ds_diagnostic_MainActivity_nativeRunThreadsDemo(
     JNIEnv* environment,
     jobject) {
-    try {
-        return to_java_string(environment, run_threads_demo());
-    } catch (const std::exception& error) {
-        return to_java_string(
-            environment,
-            std::string("Exceção ao executar o programa em C: ") + error.what());
-    } catch (...) {
-        return to_java_string(
-            environment, "Falha inesperada ao executar o programa em C.");
-    }
+    return run_program_for_java(environment,
+                                std::begin(aurora::fixtures::threads_demo_elf),
+                                std::end(aurora::fixtures::threads_demo_elf),
+                                kThreadsDemoBudget);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_aurora3ds_diagnostic_MainActivity_nativeRunCtruDemo(
+    JNIEnv* environment,
+    jobject) {
+    return run_program_for_java(environment,
+                                std::begin(aurora::fixtures::ctru_demo_3dsx),
+                                std::end(aurora::fixtures::ctru_demo_3dsx),
+                                kCtruDemoBudget);
 }

@@ -15,7 +15,4 @@ add_subdirectory(
 
 add_library(aurora_android SHARED native_bridge.cpp)
 target_compile_features(aurora_android PRIVATE cxx_std_17)
-target_include_directories(aurora_android PRIVATE
-    "${AURORA_PROJECT_ROOT}/core/fixtures"
-)
-target_link_libraries(aurora_android PRIVATE aurora_core)
+target_link_libraries(aurora_android PRIVATE aurora_core aurora_fixtures)

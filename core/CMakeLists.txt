@@ -21,6 +21,26 @@ if(NOT MSVC)
     target_compile_options(aurora_core PRIVATE -ffp-contract=off)
 endif()
 
+# Example programs for the tests and the app. The 3DSX is embedded as an array.
+set(AURORA_CTRU_DEMO "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ctru_demo/ctru_demo.3dsx")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${AURORA_CTRU_DEMO}")
+file(READ "${AURORA_CTRU_DEMO}" AURORA_CTRU_DEMO_HEX HEX)
+string(REGEX REPLACE "(..)" "0x\\1," AURORA_CTRU_DEMO_BYTES "${AURORA_CTRU_DEMO_HEX}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/fixtures/ctru_demo_3dsx.hpp"
+"#pragma once
+
+#include <cstdint>
+
+namespace aurora::fixtures {
+inline constexpr std::uint8_t ctru_demo_3dsx[] = {${AURORA_CTRU_DEMO_BYTES}};
+}
+")
+add_library(aurora_fixtures INTERFACE)
+target_include_directories(aurora_fixtures INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures
+    ${CMAKE_CURRENT_BINARY_DIR}/fixtures
+)
+
 option(AURORA_BUILD_TESTS "Build aurora_core tests" OFF)
 if(AURORA_BUILD_TESTS)
     enable_testing()
@@ -28,8 +48,7 @@ if(AURORA_BUILD_TESTS)
     target_link_libraries(aurora_core_tests PRIVATE aurora_core)
     add_test(NAME aurora_core_tests COMMAND aurora_core_tests)
     add_executable(aurora_program_tests tests/program_tests.cpp)
-    target_link_libraries(aurora_program_tests PRIVATE aurora_core)
-    target_include_directories(aurora_program_tests PRIVATE fixtures)
+    target_link_libraries(aurora_program_tests PRIVATE aurora_core aurora_fixtures)
     add_test(NAME aurora_program_tests COMMAND aurora_program_tests)
     add_executable(aurora_address_space_tests tests/address_space_tests.cpp)
     target_link_libraries(aurora_address_space_tests PRIVATE aurora_core)
@@ -38,4 +57,3 @@ if(AURORA_BUILD_TESTS)
     target_link_libraries(aurora_kernel_tests PRIVATE aurora_core)
     add_test(NAME aurora_kernel_tests COMMAND aurora_kernel_tests)
 endif()
-
