@@ -1208,6 +1208,7 @@ void test_srv_and_apt_ipc_startup_commands() {
     if (execution.status != RunStatus::process_exited) {
         std::cerr << "APT IPC stop status=" << static_cast<int>(execution.status)
                   << " pc=0x" << std::hex << guest.kernel.visible_state().program_counter
+                  << " r0=0x" << guest.reg(0) << " r1=0x" << guest.reg(1)
                   << std::dec << " steps=" << execution.steps_executed << '\n';
     }
     check(execution.status == RunStatus::process_exited,
