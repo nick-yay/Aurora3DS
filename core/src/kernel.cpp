@@ -693,6 +693,15 @@ Kernel::Stop Kernel::dispatch_apt(AddressSpace& memory,
         if (message.translated_parameters[0] != expected_descriptor) {
             return RunStatus::unsupported_supervisor_call;
         }
+        const std::uint64_t input_address = message.translated_parameters[1];
+        for (std::uint32_t offset = 0; offset < input_size; ++offset) {
+            const std::uint64_t address = input_address + offset;
+            std::uint8_t ignored = 0;
+            if (address >= (std::uint64_t{1} << 32U) ||
+                !memory.read8(static_cast<std::uint32_t>(address), ignored)) {
+                return RunStatus::memory_fault;
+            }
+        }
         const std::uint64_t static_buffers =
             static_cast<std::uint64_t>(cpu_.save_state().thread_pointer) + 0x180U;
         if (static_buffers + 8U > (std::uint64_t{1} << 32U)) {

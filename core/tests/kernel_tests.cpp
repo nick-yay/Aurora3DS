@@ -1267,6 +1267,45 @@ void test_srv_and_apt_ipc_startup_commands() {
           "APT prepare-close, zero-data close, and finalize return success");
 }
 
+void test_apt_rejects_unmapped_utility_input() {
+    Guest guest;
+    constexpr std::uint32_t port_name = 0x80U;
+    const char name[] = "srv:";
+    for (std::size_t index = 0; index < sizeof(name); ++index) {
+        check(guest.memory.write8(kData + port_name + static_cast<std::uint32_t>(index),
+                                  static_cast<std::uint8_t>(name[index])).success,
+              "write SRV port name for malformed APT request");
+    }
+    check(guest.memory.write8(kData + 0x600U, 0xFFU).success,
+          "seed APT output byte for malformed request");
+    guest.word(0, kData + kSrvHandle);
+    guest.word(1, kData + port_name);
+    guest.svc(kConnectToPort);
+    guest.copy(2, 1);
+    guest.word(10, kData);
+    guest.str(2, kSrvHandle);
+    guest.write_ipc_word(0, aurora::make_ipc_header(5, 4, 0));
+    guest.write_ipc_word(1, 0x3A545041U);
+    guest.write_ipc_word(2, 0x55U);
+    guest.write_ipc_word(3, 5U);
+    guest.write_ipc_word(4, 0U);
+    guest.send_ipc(kSrvHandle);
+    guest.save_ipc_word(3, kAptHandle);
+    guest.set_static_buffer(0, (1U << 14U) | 2U, kData + 0x600U);
+    guest.write_ipc_word(0, aurora::make_ipc_header(0x4B, 3, 2));
+    guest.write_ipc_word(1, 4U);
+    guest.write_ipc_word(2, 1U);
+    guest.write_ipc_word(3, 1U);
+    guest.write_ipc_word(4, (1U << 14U) | (1U << 10U) | 2U);
+    guest.write_ipc_word(5, 0x8000U);  // Unmapped input address.
+    guest.send_ipc(kAptHandle);
+    const RunResult result = guest.run();
+    std::uint8_t output = 0;
+    check(result.status == RunStatus::memory_fault &&
+              guest.memory.read8(kData + 0x600U, output).success && output == 0xFFU,
+          "APT AppletUtility rejects unreadable input without changing output");
+}
+
 void test_wait_synchronization_n_wait_any() {
     constexpr std::uint32_t handles = 0x340U;
     Guest guest;
@@ -1439,6 +1478,7 @@ int main() {
     test_resource_limits();
     test_address_arbiter();
     test_srv_and_apt_ipc_startup_commands();
+    test_apt_rejects_unmapped_utility_input();
     test_wait_synchronization_n_wait_any();
     test_mutex_handoff_to_waiting_thread();
     test_budget_splitting();
