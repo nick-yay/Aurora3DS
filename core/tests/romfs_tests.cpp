@@ -84,7 +84,7 @@ Bytes make_level3() {
 
     const std::size_t root_file = file_meta_offset;
     put32(image, root_file + 0, 0);
-    put32(image, root_file + 4, 52);
+    put32(image, root_file + 4, 0xFFFFFFFFU);
     put64(image, root_file + 8, 0);
     put64(image, root_file + 16, 5);
     put32(image, root_file + 24, 0xFFFFFFFFU);
@@ -119,12 +119,12 @@ int main() {
     std::uint64_t size = 99;
     check(romfs.file_size("/hello.txt", size) == RomFsStatus::success && size == 5,
           "root file size");
-    check(romfs.file_size("/sub/caf\u00E9.bin", size) == RomFsStatus::success && size == 4,
+    check(romfs.file_size(u8"/sub/caf\u00E9.bin", size) == RomFsStatus::success && size == 4,
           "nested UTF-8 path resolves UTF-16 metadata");
 
     char output[8] = {'?', '?', '?', '?', '?', '?', '?', '?'};
     std::size_t read = 99;
-    check(romfs.read("/sub/caf\u00E9.bin", 1, output, sizeof(output), read) ==
+    check(romfs.read(u8"/sub/caf\u00E9.bin", 1, output, sizeof(output), read) ==
               RomFsStatus::success && read == 3 &&
               std::string(output, output + 3) == "ata" && output[3] == '?',
           "read clips to file end and preserves trailing destination");

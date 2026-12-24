@@ -41,7 +41,7 @@ Pop-Location
 
 Com um aparelho conectado e autorizado no `adb`, use `gradle :app:installDebug` para compilar e instalar. Se Gradle e todas as dependências do projeto já estiverem no cache local, acrescente `--offline` ao comando. O APK de diagnóstico é gerado em `android/app/build/outputs/apk/debug/app-debug.apk`. O build nativo Android inclui `arm64-v8a` e `x86_64`.
 
-O aplicativo mostra as proporções das telas e executa pelo JNI o diagnóstico `MOV r0, #7` seguido de `ADD r0, r0, #5`. Os botões "Executar programa em C (threads)" e "Executar .3dsx (libctru)" mostram as mensagens do programa, as instruções executadas e o motivo da parada. O direcional, A, B e a área de toque inferior enviam entrada a um ELF de diagnóstico. O app mostra os botões e as coordenadas que o programa emulado leu da memória HID. Os painéis ainda não têm framebuffer ativo.
+O aplicativo mostra as proporções das telas e executa pelo JNI o diagnóstico `MOV r0, #7` seguido de `ADD r0, r0, #5`. Os botões "Executar programa em C (threads)" e "Executar .3dsx (libctru)" mostram as mensagens do programa, as instruções executadas e o motivo da parada. Os botões digitais e a área de toque inferior enviam entrada a um ELF de diagnóstico. O app mostra os botões e as coordenadas que o programa emulado leu da memória HID. Os painéis ainda não têm framebuffer ativo.
 
 ## Validação pendente
 

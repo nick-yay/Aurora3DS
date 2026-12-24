@@ -253,19 +253,24 @@ class MainActivity : Activity() {
         addDirection(dpad, "↓", "Baixo", 7, 2, 1)
         card.addView(dpad, centeredParams(top = 14))
 
-        val actionButtons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        val buttonRows = listOf(
+            listOf("A" to 0, "B" to 1, "X" to 10, "Y" to 11),
+            listOf("L" to 9, "R" to 8, "Select" to 2, "Start" to 3)
+        )
+        for (buttons in buttonRows) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for ((label, bit) in buttons) {
+                val control = controllerButton(label, "Botão $label", bit).apply {
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(dp(2), paddingTop, dp(2), paddingBottom)
+                }
+                row.addView(control, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                })
+            }
+            card.addView(row, marginParams(top = 8))
         }
-        actionButtons.addView(
-            controllerButton("A", "Botão A", 0),
-            LinearLayout.LayoutParams(dp(64), dp(48)).apply { marginEnd = dp(8) }
-        )
-        actionButtons.addView(
-            controllerButton("B", "Botão B", 1),
-            LinearLayout.LayoutParams(dp(64), dp(48))
-        )
-        card.addView(actionButtons, centeredParams(top = 8))
 
         controllerStatus = text(
             "Pressione um botão para conferir a leitura.",
