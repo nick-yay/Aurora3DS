@@ -187,7 +187,7 @@ class MainActivity : Activity() {
         card.addView(sectionTitle("CONTROLES TÁTEIS"))
         card.addView(
             text(
-                "Controles enviados ao estado HID nativo; o fixture atual não os consome.",
+                "O diagnóstico mostra os botões lidos pelo programa emulado.",
                 14,
                 color(R.color.text_secondary)
             ),
@@ -221,7 +221,7 @@ class MainActivity : Activity() {
         card.addView(actionButtons, centeredParams(top = 8))
 
         controllerStatus = text(
-            "Toque em um controle para ver o feedback.",
+            "Pressione um botão para conferir a leitura.",
             13,
             color(R.color.text_secondary)
         ).apply {
