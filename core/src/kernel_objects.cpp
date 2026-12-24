@@ -35,9 +35,21 @@ KernelObjectResult KernelObjectTable::allocate(KernelObjectType type,
 KernelObjectResult KernelObjectTable::create_event(bool manual_reset,
                                                    bool initially_signaled,
                                                    KernelHandle& out) noexcept {
+    return allocate_with_handle(KernelObjectType::event, manual_reset,
+                                initially_signaled, out);
+}
+
+KernelObjectResult KernelObjectTable::create_stateless(KernelObjectType type,
+                                                       KernelHandle& out) noexcept {
+    return allocate_with_handle(type, false, false, out);
+}
+
+KernelObjectResult KernelObjectTable::allocate_with_handle(KernelObjectType type,
+                                                           bool manual_reset,
+                                                           bool signaled,
+                                                           KernelHandle& out) noexcept {
     KernelObjectId id = 0;
-    KernelObjectResult result = allocate(KernelObjectType::event, manual_reset,
-                                         initially_signaled, id);
+    KernelObjectResult result = allocate(type, manual_reset, signaled, id);
     if (!result) {
         return result;
     }

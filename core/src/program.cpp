@@ -313,20 +313,29 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
         return result;
     }
 
-    const AddressSpaceStatus stack = candidate.memory.map(
-        main_stack_top - main_stack_bytes, main_stack_bytes,
-        Permission::read | Permission::write);
-    if (!stack) {
-        switch (stack.error.reason) {
+    constexpr struct {
+        std::uint32_t base;
+        std::uint32_t size;
+    } thread_areas[] = {
+        {main_stack_top - main_stack_bytes, main_stack_bytes},
+        {Kernel::tls_base, Kernel::tls_bytes},
+    };
+    for (const auto& area : thread_areas) {
+        const AddressSpaceStatus mapped = candidate.memory.map(
+            area.base, area.size, Permission::read | Permission::write);
+        if (mapped) {
+            continue;
+        }
+        switch (mapped.error.reason) {
         case AddressSpaceErrorReason::overlap:
             return failure(ProgramLoadStatus::overlapping_segments,
-                           "ELF segments overlap the main thread stack");
+                           "program segments overlap the main stack or thread-local storage");
         case AddressSpaceErrorReason::allocation_failure:
             return failure(ProgramLoadStatus::allocation_failed,
-                           "not enough memory for the main thread stack");
+                           "not enough memory for the main stack or thread-local storage");
         default:
             return failure(ProgramLoadStatus::memory_limit_exceeded,
-                           "no address space left for the main thread stack");
+                           "no address space left for the main stack or thread-local storage");
         }
     }
 
@@ -335,7 +344,8 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
         kernel = std::make_unique<Kernel>();
     } catch (const std::bad_alloc&) {
     }
-    if (!kernel || !kernel->reset(candidate.entry_point, main_stack_top)) {
+    if (!kernel ||
+        !kernel->reset(candidate.memory, candidate.entry_point, main_stack_top)) {
         return failure(ProgramLoadStatus::allocation_failed,
                        "not enough memory for the kernel state");
     }
@@ -351,7 +361,7 @@ ProgramLoadResult Session::load(const std::vector<std::uint8_t>& bytes) {
 bool Session::start() noexcept {
     if (!kernel_ || state_ == SessionState::running ||
         state_ == SessionState::paused ||
-        !kernel_->reset(program_.entry_point, main_stack_top)) {
+        !kernel_->reset(program_.memory, program_.entry_point, main_stack_top)) {
         return false;
     }
     last_result_.reset();
@@ -376,7 +386,8 @@ bool Session::resume() noexcept {
 }
 
 bool Session::stop() noexcept {
-    if (!kernel_ || !kernel_->reset(program_.entry_point, main_stack_top)) {
+    if (!kernel_ ||
+        !kernel_->reset(program_.memory, program_.entry_point, main_stack_top)) {
         return false;
     }
     last_result_.reset();

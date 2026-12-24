@@ -1,5 +1,6 @@
 #include <aurora/kernel.hpp>
 
+#include <algorithm>
 #include <limits>
 
 namespace aurora {
@@ -10,11 +11,23 @@ constexpr std::uint32_t kResultTimeout = 0x09401BFEU;
 constexpr std::uint32_t kResultInvalidHandle = 0xD8E007F7U;
 constexpr std::uint32_t kResultOutOfRange = 0xE0E01BFDU;
 constexpr std::uint32_t kResultInvalidProcessor = 0xD9001BEAU;
+constexpr std::uint32_t kResultInvalidEnum = 0xD8E007EDU;
+constexpr std::uint32_t kResultMisalignedAddress = 0xD8E007F1U;
+constexpr std::uint32_t kResultInvalidAddress = 0xE0E01BF5U;
+constexpr std::uint32_t kResultOutOfMemory = 0xC860180AU;
+constexpr std::uint32_t kResultInvalidPermissions = 0xD9001814U;
 
 constexpr std::uint32_t kCurrentThreadHandle = 0xFFFF8000U;
 constexpr std::uint32_t kCurrentProcessHandle = 0xFFFF8001U;
 
 constexpr std::uint32_t kLowestPriority = 0x3FU;
+
+constexpr std::uint32_t kHeapBegin = 0x08000000U;
+constexpr std::uint32_t kHeapEnd = 0x0E000000U;
+constexpr std::uint32_t kLinearHeapBegin = 0x30000000U;
+constexpr std::uint32_t kLinearHeapEnd = 0x38000000U;
+
+constexpr std::uint64_t kInfinite = std::numeric_limits<std::uint64_t>::max();
 
 std::uint64_t join_words(std::uint32_t low, std::uint32_t high) noexcept {
     return (static_cast<std::uint64_t>(high) << 32U) | low;
@@ -36,16 +49,22 @@ Kernel::Kernel() : objects_(max_handles, max_handles + 2U * max_threads) {
     // A failed scheduler reservation is retried and reported by reset().
     scheduler_.reserve(max_threads);
     expired_.reserve(max_threads);
+    heaps_.reserve(max_heaps);
     debug_output_.reserve(max_debug_bytes);
 }
 
-bool Kernel::reset(std::uint32_t entry_point, std::uint32_t stack_top) noexcept {
+bool Kernel::reset(AddressSpace& memory, std::uint32_t entry_point,
+                   std::uint32_t stack_top) noexcept {
     active_ = false;
     stopped_ = {RunStatus::kernel_failure, 0, 0, 0};
     scheduler_.clear();
     objects_.clear();
     threads_.fill(Thread{});
     debug_output_.clear();
+    for (const Heap& heap : heaps_) {
+        memory.unmap(heap.base, heap.size);
+    }
+    heaps_.clear();
     current_ = 0;
     live_threads_ = 0;
     next_wait_sequence_ = 0;
@@ -54,7 +73,8 @@ bool Kernel::reset(std::uint32_t entry_point, std::uint32_t stack_top) noexcept 
     Thread& main_thread = threads_[0];
     if (!scheduler_.reserve(max_threads) || !objects_.create_thread(main_thread.object) ||
         scheduler_.create_thread(main_thread_priority, main_thread.id) !=
-            SchedulerStatus::success) {
+            SchedulerStatus::success ||
+        !prepare_tls(memory, 0)) {
         return false;
     }
     main_thread.context.registers[13] = stack_top;
@@ -173,6 +193,45 @@ bool Kernel::wake(std::size_t index) noexcept {
     return scheduler_.cancel_wait(threads_[index].id) == SchedulerStatus::success;
 }
 
+// Gives the thread in slot `index` a zeroed TLS block.
+bool Kernel::prepare_tls(AddressSpace& memory, std::size_t index) noexcept {
+    const std::uint32_t base =
+        tls_base + static_cast<std::uint32_t>(index) * tls_block_bytes;
+    for (std::uint32_t offset = 0; offset < tls_block_bytes; offset += 4U) {
+        if (!memory.write32(base + offset, 0)) {
+            return false;
+        }
+    }
+    threads_[index].context.thread_pointer = base;
+    return true;
+}
+
+// Selects the thread that has waited longest or, by priority, the most urgent
+// one. Returns false if the scheduler does not know a waiting thread.
+bool Kernel::find_waiter(KernelObjectId object, std::uint32_t address, bool by_priority,
+                         std::optional<std::size_t>& out) noexcept {
+    out.reset();
+    std::uint32_t selected_priority = 0;
+    for (std::size_t index = 0; index < threads_.size(); ++index) {
+        const Thread& thread = threads_[index];
+        if (thread.waiting_on != object || thread.wait_address != address) {
+            continue;
+        }
+        std::uint32_t priority = 0;
+        if (by_priority &&
+            scheduler_.priority_of(thread.id, priority) != SchedulerStatus::success) {
+            return false;
+        }
+        if (!out || priority < selected_priority ||
+            (priority == selected_priority &&
+             thread.wait_sequence < threads_[*out].wait_sequence)) {
+            out = index;
+            selected_priority = priority;
+        }
+    }
+    return true;
+}
+
 bool Kernel::signal(KernelObjectId object) noexcept {
     const bool oneshot = objects_.is_oneshot(object);
     objects_.set_signaled(object, true);
@@ -180,23 +239,8 @@ bool Kernel::signal(KernelObjectId object) noexcept {
         // A oneshot signal goes to the most urgent waiter; a sticky one wakes
         // everybody in the order they started waiting.
         std::optional<std::size_t> selected;
-        std::uint32_t selected_priority = 0;
-        for (std::size_t index = 0; index < threads_.size(); ++index) {
-            const Thread& thread = threads_[index];
-            if (thread.waiting_on != object) {
-                continue;
-            }
-            std::uint32_t priority = 0;
-            if (oneshot && scheduler_.priority_of(thread.id, priority) !=
-                               SchedulerStatus::success) {
-                return false;
-            }
-            if (!selected || priority < selected_priority ||
-                (priority == selected_priority &&
-                 thread.wait_sequence < threads_[*selected].wait_sequence)) {
-                selected = index;
-                selected_priority = priority;
-            }
+        if (!find_waiter(object, 0, oneshot, selected)) {
+            return false;
         }
         if (!selected) {
             return true;
@@ -238,17 +282,28 @@ bool Kernel::deadline_after(std::uint64_t nanoseconds,
     return true;
 }
 
-Kernel::Stop Kernel::supervisor_call(const AddressSpace& memory,
+bool Kernel::lookup(KernelHandle handle, KernelObjectType type,
+                    KernelObjectId& out) const noexcept {
+    KernelObjectType actual = type;
+    return objects_.type_of(handle, actual) && actual == type &&
+           objects_.lookup(handle, out);
+}
+
+Kernel::Stop Kernel::supervisor_call(AddressSpace& memory,
                                      std::uint32_t number) noexcept {
     switch (number) {
+    case 0x01U: return control_memory(memory);
     case 0x03U: return RunStatus::process_exited;
-    case 0x08U: return create_thread();
+    case 0x08U: return create_thread(memory);
     case 0x09U: return exit_thread();
     case 0x0AU: return sleep_thread();
+    case 0x0BU: return get_thread_priority();
     case 0x17U: return create_event();
     case 0x18U:
     case 0x19U:
     case 0x23U: return handle_call(number);
+    case 0x21U: return create_address_arbiter();
+    case 0x22U: return arbitrate_address(memory);
     case 0x24U: return wait_synchronization();
     case 0x28U: {
         const std::uint64_t tick = current_tick();
@@ -256,13 +311,88 @@ Kernel::Stop Kernel::supervisor_call(const AddressSpace& memory,
         cpu_.set_register(1, static_cast<std::uint32_t>(tick >> 32U));
         return std::nullopt;
     }
+    case 0x38U: return get_resource_limit();
+    case 0x39U: return get_resource_limit_values(memory, false);
+    case 0x3AU: return get_resource_limit_values(memory, true);
     case 0x3CU: return RunStatus::guest_break;
     case 0x3DU: return output_debug_string(memory);
     default: return RunStatus::unsupported_supervisor_call;
     }
 }
 
-Kernel::Stop Kernel::create_thread() noexcept {
+// Only whole-region FREE, ALLOC, and linear ALLOC. Requests whose hardware
+// result is not confirmed stop the process instead of guessing a code.
+Kernel::Stop Kernel::control_memory(AddressSpace& memory) noexcept {
+    const std::uint32_t operation = argument(0);
+    const std::uint32_t address = argument(1);
+    const std::uint32_t size = argument(3);
+    const std::uint32_t permissions = argument(4);
+    constexpr std::uint32_t release = 1U;
+    constexpr std::uint32_t allocate = 3U;
+    constexpr std::uint32_t allocate_linear = 0x10003U;
+    constexpr auto page = static_cast<std::uint32_t>(AddressSpace::page_size);
+
+    if (size == 0 || size % page != 0 || address % page != 0) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    if (operation == release) {
+        const auto heap = std::find_if(
+            heaps_.begin(), heaps_.end(), [address, size](const Heap& candidate) {
+                return candidate.base == address && candidate.size == size;
+            });
+        if (heap == heaps_.end()) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+        if (!memory.unmap(address, size)) {
+            return RunStatus::kernel_failure;
+        }
+        heaps_.erase(heap);
+        set_result(kResultSuccess);
+        return std::nullopt;
+    }
+    if (operation != allocate && (operation != allocate_linear || address != 0)) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    if (permissions > 3U) {
+        set_result(kResultInvalidPermissions);
+        return std::nullopt;
+    }
+    if (heaps_.size() == max_heaps) {
+        return RunStatus::kernel_failure;
+    }
+
+    std::uint32_t base = address;
+    std::uint32_t used_base = 0;
+    std::uint64_t used_size = 0;
+    if (operation == allocate) {
+        if (base < kHeapBegin || base > kHeapEnd || size > kHeapEnd - base ||
+            memory.find_overlapping_region(base, size, used_base, used_size)) {
+            set_result(kResultInvalidAddress);
+            return std::nullopt;
+        }
+    } else {
+        base = kLinearHeapBegin;
+        while (base < kLinearHeapEnd && size <= kLinearHeapEnd - base &&
+               memory.find_overlapping_region(base, size, used_base, used_size)) {
+            base = static_cast<std::uint32_t>(used_base + used_size);
+        }
+        if (base >= kLinearHeapEnd || size > kLinearHeapEnd - base) {
+            set_result(kResultOutOfMemory);
+            return std::nullopt;
+        }
+    }
+    // Guest permission bits match Permission: 1 reads and 2 writes.
+    if (!memory.map(base, size, static_cast<Permission>(permissions))) {
+        set_result(kResultOutOfMemory);
+        return std::nullopt;
+    }
+    heaps_.push_back({base, size});
+    set_result(kResultSuccess);
+    cpu_.set_register(1, base);
+    return std::nullopt;
+}
+
+Kernel::Stop Kernel::create_thread(AddressSpace& memory) noexcept {
     const std::uint32_t priority = argument(0);
     const std::uint32_t entry = argument(1);
     const std::uint32_t processor = argument(4);
@@ -297,6 +427,9 @@ Kernel::Stop Kernel::create_thread() noexcept {
     thread.context.registers[0] = argument(2);
     thread.context.registers[13] = argument(3) & ~7U;
     thread.context.program_counter = entry;
+    if (!prepare_tls(memory, static_cast<std::uint32_t>(id) - 1U)) {
+        return RunStatus::kernel_failure;
+    }
     ++live_threads_;
 
     set_result(kResultSuccess);
@@ -338,6 +471,30 @@ Kernel::Stop Kernel::sleep_thread() noexcept {
     return std::nullopt;
 }
 
+Kernel::Stop Kernel::get_thread_priority() noexcept {
+    const KernelHandle handle{argument(1)};
+    KernelObjectId object = threads_[current_].object;
+    if (handle.value != kCurrentThreadHandle &&
+        !lookup(handle, KernelObjectType::thread, object)) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+    for (const Thread& thread : threads_) {
+        if (thread.object != object) {
+            continue;
+        }
+        std::uint32_t priority = 0;
+        if (scheduler_.priority_of(thread.id, priority) != SchedulerStatus::success) {
+            return RunStatus::kernel_failure;
+        }
+        set_result(kResultSuccess);
+        cpu_.set_register(1, priority);
+        return std::nullopt;
+    }
+    // The priority of an exited thread is not kept.
+    return RunStatus::unsupported_supervisor_call;
+}
+
 Kernel::Stop Kernel::create_event() noexcept {
     const std::uint32_t reset_type = argument(1);
     if (reset_type > 1U) {
@@ -349,6 +506,131 @@ Kernel::Stop Kernel::create_event() noexcept {
     }
     set_result(kResultSuccess);
     cpu_.set_register(1, handle.value);
+    return std::nullopt;
+}
+
+Kernel::Stop Kernel::create_address_arbiter() noexcept {
+    KernelHandle handle;
+    if (!objects_.create_stateless(KernelObjectType::address_arbiter, handle)) {
+        return RunStatus::kernel_failure;
+    }
+    set_result(kResultSuccess);
+    cpu_.set_register(1, handle.value);
+    return std::nullopt;
+}
+
+Kernel::Stop Kernel::arbitrate_address(const AddressSpace& memory) noexcept {
+    const std::uint32_t address = argument(1);
+    const std::uint32_t type = argument(2);
+    const std::uint32_t value = argument(3);
+    constexpr std::uint32_t signal_waiters = 0;
+    constexpr std::uint32_t wait_if_less = 1;
+    constexpr std::uint32_t wait_if_less_timeout = 3;
+
+    KernelObjectId arbiter = 0;
+    if (!lookup(KernelHandle{argument(0)}, KernelObjectType::address_arbiter, arbiter)) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+    if (address % 4U != 0) {
+        set_result(kResultMisalignedAddress);
+        return std::nullopt;
+    }
+    if (type > 4U) {
+        set_result(kResultInvalidEnum);
+        return std::nullopt;
+    }
+
+    if (type == signal_waiters) {
+        const bool everyone = (value >> 31U) != 0;
+        for (std::uint32_t woken = 0; everyone || woken < value; ++woken) {
+            std::optional<std::size_t> selected;
+            if (!find_waiter(arbiter, address, true, selected)) {
+                return RunStatus::kernel_failure;
+            }
+            if (!selected) {
+                break;
+            }
+            if (!wake(*selected)) {
+                return RunStatus::kernel_failure;
+            }
+        }
+        set_result(kResultSuccess);
+        return std::nullopt;
+    }
+    // Sources disagree on whether types 2 and 4 decrement before comparing.
+    if (type != wait_if_less && type != wait_if_less_timeout) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+
+    std::uint32_t word = 0;
+    if (!memory.read32(address, word)) {
+        set_result(kResultInvalidAddress);
+        return std::nullopt;
+    }
+    // Flipping the sign bits turns the signed comparison into an unsigned one.
+    if ((word ^ 0x80000000U) >= (value ^ 0x80000000U)) {
+        set_result(kResultSuccess);
+        return std::nullopt;
+    }
+    // Without a timeout, r4 and r5 hold unrelated values.
+    return block_current(arbiter,
+                         type == wait_if_less_timeout
+                             ? join_words(argument(4), argument(5))
+                             : kInfinite,
+                         address);
+}
+
+Kernel::Stop Kernel::get_resource_limit() noexcept {
+    if (argument(1) != kCurrentProcessHandle) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+    KernelHandle handle;
+    if (!objects_.create_stateless(KernelObjectType::resource_limit, handle)) {
+        return RunStatus::kernel_failure;
+    }
+    set_result(kResultSuccess);
+    cpu_.set_register(1, handle.value);
+    return std::nullopt;
+}
+
+// Only committed memory is modeled, against the backing-store limit. Bad
+// pointers stop the process, as in output_debug_string.
+Kernel::Stop Kernel::get_resource_limit_values(AddressSpace& memory,
+                                               bool current) noexcept {
+    constexpr std::uint32_t commit = 1;
+    constexpr std::uint32_t resource_types = 10;
+    const std::uint32_t values = argument(0);
+    const std::uint32_t names = argument(2);
+    const std::uint32_t count = argument(3);
+    KernelObjectId limit = 0;
+    if (!lookup(KernelHandle{argument(1)}, KernelObjectType::resource_limit, limit)) {
+        set_result(kResultInvalidHandle);
+        return std::nullopt;
+    }
+    if (count == 0 || count > resource_types) {
+        return RunStatus::unsupported_supervisor_call;
+    }
+    for (std::uint32_t index = 0; index < count; ++index) {
+        std::uint32_t name = 0;
+        if (!memory.read32(names + 4U * index, name)) {
+            return RunStatus::memory_fault;
+        }
+        if (name != commit) {
+            return RunStatus::unsupported_supervisor_call;
+        }
+    }
+    if (!memory.can_write(values, 8U * count)) {
+        return RunStatus::memory_fault;
+    }
+    const auto value = static_cast<std::uint32_t>(
+        current ? memory.mapped_bytes() : AddressSpace::max_mapped_bytes);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        memory.write32(values + 8U * index, value);
+        memory.write32(values + 8U * index + 4U, 0);
+    }
+    set_result(kResultSuccess);
     return std::nullopt;
 }
 
@@ -382,19 +664,30 @@ Kernel::Stop Kernel::handle_call(std::uint32_t number) noexcept {
 Kernel::Stop Kernel::wait_synchronization() noexcept {
     const KernelHandle handle{argument(0)};
     const std::uint64_t timeout = join_words(argument(2), argument(3));
-    const bool infinite = timeout == std::numeric_limits<std::uint64_t>::max();
-    if (is_pseudo_handle(handle.value) || (is_negative(timeout) && !infinite)) {
+    if (is_pseudo_handle(handle.value) ||
+        (is_negative(timeout) && timeout != kInfinite)) {
         return RunStatus::unsupported_supervisor_call;
     }
 
     KernelObjectId object = 0;
-    if (!objects_.lookup(handle, object)) {
+    if (!lookup(handle, KernelObjectType::event, object) &&
+        !lookup(handle, KernelObjectType::thread, object)) {
         set_result(kResultInvalidHandle);
         return std::nullopt;
     }
     if (objects_.try_acquire(object)) {
         set_result(kResultSuccess);
         return std::nullopt;
+    }
+    return block_current(object, timeout, 0);
+}
+
+// The thread waits on `object` and, for an arbiter, on `address` within it.
+Kernel::Stop Kernel::block_current(KernelObjectId object, std::uint64_t timeout,
+                                   std::uint32_t address) noexcept {
+    const bool infinite = timeout == kInfinite;
+    if (is_negative(timeout) && !infinite) {
+        return RunStatus::unsupported_supervisor_call;
     }
     if (timeout == 0) {
         set_result(kResultTimeout);
@@ -415,6 +708,7 @@ Kernel::Stop Kernel::wait_synchronization() noexcept {
     // The wait holds its own reference, so closing the handle is harmless.
     objects_.retain(object);
     thread.waiting_on = object;
+    thread.wait_address = address;
     thread.wait_sequence = next_wait_sequence_++;
     return std::nullopt;
 }

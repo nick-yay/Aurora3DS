@@ -273,7 +273,7 @@ void test_session_commands_and_failed_load_preservation() {
     check(session.program_counter() == 0x1000, "load initializes PC to entry");
     check(session.memory() != nullptr &&
               session.memory()->mapped_bytes() ==
-                  4096 + aurora::Session::main_stack_bytes &&
+                  4096 + aurora::Session::main_stack_bytes + aurora::Kernel::tls_bytes &&
               loaded.memory_size == session.memory()->mapped_bytes(),
           "loaded session exposes sparse memory view");
 

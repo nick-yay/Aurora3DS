@@ -20,7 +20,8 @@ namespace aurora {
 //
 // One executed instruction advances the clock by one tick. That is a declared
 // approximation, not ARM11 timing. Guest memory is passed to each call, so the
-// kernel never keeps a reference that a program reload could invalidate.
+// kernel never keeps a reference that a program reload could invalidate. All
+// calls on one kernel must pass the same memory, with the TLS area mapped.
 class Kernel final {
 public:
     static constexpr std::uint64_t ticks_per_second = 268111856;
@@ -28,6 +29,11 @@ public:
     static constexpr std::size_t max_threads = 32;
     static constexpr std::size_t max_handles = 256;
     static constexpr std::size_t max_debug_bytes = 4096;
+    static constexpr std::size_t max_heaps = 64;
+    // One block per thread slot, writable by the guest.
+    static constexpr std::uint32_t tls_base = 0x1FF82000;
+    static constexpr std::uint32_t tls_block_bytes = 0x200;
+    static constexpr std::uint32_t tls_bytes = max_threads * tls_block_bytes;
 
     Kernel();
     Kernel(const Kernel&) = delete;
@@ -35,9 +41,11 @@ public:
     Kernel(Kernel&&) = delete;
     Kernel& operator=(Kernel&&) = delete;
 
-    // Discards every thread, handle, and message, rewinds the clock, and
-    // creates the main thread. Returns false if host memory is exhausted.
-    bool reset(std::uint32_t entry_point, std::uint32_t stack_top) noexcept;
+    // Discards every thread, handle, and message, unmaps memory allocated by
+    // the guest, rewinds the clock, and creates the main thread. Returns false
+    // if host memory is exhausted or the TLS area is not writable.
+    bool reset(AddressSpace& memory, std::uint32_t entry_point,
+               std::uint32_t stack_top) noexcept;
 
     // Runs until the instruction budget ends or the process stops. Splitting a
     // budget across calls must not change guest-visible results. When every
@@ -60,22 +68,42 @@ private:
         ThreadId id = 0;
         KernelObjectId object = 0;  // Zero marks a free entry.
         KernelObjectId waiting_on = 0;
+        std::uint32_t wait_address = 0;  // Used only by address arbiter waits.
         std::uint64_t wait_sequence = 0;
+    };
+
+    // A region mapped by ControlMemory.
+    struct Heap {
+        std::uint32_t base = 0;
+        std::uint32_t size = 0;
     };
 
     // An empty value means that execution continues.
     using Stop = std::optional<RunStatus>;
 
-    Stop supervisor_call(const AddressSpace& memory, std::uint32_t number) noexcept;
-    Stop create_thread() noexcept;
+    Stop supervisor_call(AddressSpace& memory, std::uint32_t number) noexcept;
+    Stop control_memory(AddressSpace& memory) noexcept;
+    Stop create_thread(AddressSpace& memory) noexcept;
     Stop exit_thread() noexcept;
     Stop sleep_thread() noexcept;
+    Stop get_thread_priority() noexcept;
     Stop create_event() noexcept;
+    Stop create_address_arbiter() noexcept;
+    Stop arbitrate_address(const AddressSpace& memory) noexcept;
+    Stop get_resource_limit() noexcept;
+    Stop get_resource_limit_values(AddressSpace& memory, bool current) noexcept;
     Stop handle_call(std::uint32_t number) noexcept;
     Stop wait_synchronization() noexcept;
     Stop output_debug_string(const AddressSpace& memory) noexcept;
     Stop schedule() noexcept;
+    Stop block_current(KernelObjectId object, std::uint64_t timeout,
+                       std::uint32_t address) noexcept;
 
+    bool prepare_tls(AddressSpace& memory, std::size_t index) noexcept;
+    bool find_waiter(KernelObjectId object, std::uint32_t address, bool by_priority,
+                     std::optional<std::size_t>& out) noexcept;
+    bool lookup(KernelHandle handle, KernelObjectType type,
+                KernelObjectId& out) const noexcept;
     bool signal(KernelObjectId object) noexcept;
     bool wake(std::size_t index) noexcept;
     void end_wait(std::size_t index, std::uint32_t result) noexcept;
@@ -90,6 +118,7 @@ private:
     KernelObjectTable objects_;
     std::array<Thread, max_threads> threads_{};
     std::vector<ThreadId> expired_;
+    std::vector<Heap> heaps_;
     std::string debug_output_;
     std::size_t current_ = 0;
     std::size_t live_threads_ = 0;

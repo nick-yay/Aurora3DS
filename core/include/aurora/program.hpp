@@ -77,8 +77,8 @@ public:
     static constexpr std::uint32_t main_stack_top = 0x10000000;
     static constexpr std::uint32_t main_stack_bytes = 32U * 1024U;
 
-    // Maps the ELF and the main stack. A failure, including an ELF that
-    // overlaps the stack, keeps the previously loaded program.
+    // Maps the ELF, the main stack, and thread-local storage. A failure,
+    // including overlaps between them, keeps the previously loaded program.
     ProgramLoadResult load(const std::vector<std::uint8_t>& bytes);
 
     // Start (also from stopped/faulted/exited) recreates the kernel state and

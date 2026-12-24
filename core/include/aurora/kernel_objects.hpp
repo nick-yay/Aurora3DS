@@ -22,6 +22,8 @@ using KernelObjectId = std::uint32_t;
 enum class KernelObjectType : std::uint8_t {
     event = 1,
     thread = 2,
+    address_arbiter = 3,
+    resource_limit = 4,
 };
 
 enum class KernelObjectStatus : std::uint8_t {
@@ -66,6 +68,9 @@ public:
     // The new event is referenced only by the returned handle.
     KernelObjectResult create_event(bool manual_reset, bool initially_signaled,
                                     KernelHandle& out) noexcept;
+    // For objects without state of their own; referenced only by the handle.
+    KernelObjectResult create_stateless(KernelObjectType type,
+                                        KernelHandle& out) noexcept;
     // The new thread object holds one reference, owned by the running thread.
     // It is signaled (permanently) once that thread terminates.
     KernelObjectResult create_thread(KernelObjectId& out) noexcept;
@@ -113,6 +118,8 @@ private:
 
     KernelObjectResult allocate(KernelObjectType type, bool manual_reset,
                                 bool signaled, KernelObjectId& out) noexcept;
+    KernelObjectResult allocate_with_handle(KernelObjectType type, bool manual_reset,
+                                            bool signaled, KernelHandle& out) noexcept;
     KernelObjectResult find_event(KernelHandle handle,
                                   KernelObjectId& out) const noexcept;
     const Object& object(KernelObjectId id) const noexcept;

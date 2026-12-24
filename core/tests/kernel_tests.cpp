@@ -256,17 +256,26 @@ constexpr std::uint32_t kResults = 0x200;
 
 constexpr std::uint32_t kTimeout = 0x09401BFEU;
 constexpr std::uint32_t kInvalidHandle = 0xD8E007F7U;
+constexpr std::uint32_t kInvalidAddress = 0xE0E01BF5U;
+constexpr std::uint32_t kOutOfMemory = 0xC860180AU;
 
+constexpr std::uint32_t kControlMemory = 0x01;
 constexpr std::uint32_t kExitProcess = 0x03;
 constexpr std::uint32_t kCreateThread = 0x08;
 constexpr std::uint32_t kExitThread = 0x09;
 constexpr std::uint32_t kSleepThread = 0x0A;
+constexpr std::uint32_t kGetThreadPriority = 0x0B;
 constexpr std::uint32_t kCreateEvent = 0x17;
 constexpr std::uint32_t kSignalEvent = 0x18;
 constexpr std::uint32_t kClearEvent = 0x19;
+constexpr std::uint32_t kCreateArbiter = 0x21;
+constexpr std::uint32_t kArbitrate = 0x22;
 constexpr std::uint32_t kCloseHandle = 0x23;
 constexpr std::uint32_t kWait = 0x24;
 constexpr std::uint32_t kGetTick = 0x28;
+constexpr std::uint32_t kGetResourceLimit = 0x38;
+constexpr std::uint32_t kGetLimitValues = 0x39;
+constexpr std::uint32_t kGetCurrentValues = 0x3A;
 constexpr std::uint32_t kBreak = 0x3C;
 constexpr std::uint32_t kDebugString = 0x3D;
 
@@ -293,11 +302,12 @@ struct Guest {
                   .success,
               "map code");
         check(memory.map(kData, 0x1000, kReadWrite).success, "map data");
+        check(memory.map(Kernel::tls_base, Kernel::tls_bytes, kReadWrite).success, "map TLS");
         for (std::uint32_t index = 0; index < 26; ++index) {
             check(memory.write8(kData + index, static_cast<std::uint8_t>('A' + index)).success,
                   "write letters");
         }
-        check(kernel.reset(kCode, kStack), "reset kernel");
+        check(kernel.reset(memory, kCode, kStack), "reset kernel");
     }
 
     void at(std::uint32_t address) { cursor = address; }
@@ -311,6 +321,13 @@ struct Guest {
     }
     void mvn(std::uint32_t rd, std::uint32_t value) {
         emit(0xE3E00000U | (rd << 12) | immediate(value));
+    }
+    void word(std::uint32_t rd, std::uint32_t value) {
+        mov(rd, value & 0xFFU);
+        for (std::uint32_t shift = 8; shift < 32; shift += 8) {
+            emit(0xE3800000U | (rd << 16) | (rd << 12) |
+                 immediate(value & (0xFFU << shift)));
+        }
     }
     void copy(std::uint32_t rd, std::uint32_t rm) { emit(0xE1A00000U | (rd << 12) | rm); }
     void add(std::uint32_t rd, std::uint32_t rn, std::uint32_t value) {
@@ -352,6 +369,26 @@ struct Guest {
             mov(3, 0);
         }
         svc(kWait);
+    }
+    void control_memory(std::uint32_t operation, std::uint32_t address,
+                        std::uint32_t size, std::uint32_t permissions = 3) {
+        word(0, operation);
+        word(1, address);
+        mov(2, 0);
+        word(3, size);
+        mov(4, permissions);
+        svc(kControlMemory);
+    }
+    // Uses the arbiter stored at kHandle.
+    void arbitrate(std::uint32_t type, std::uint32_t address, std::uint32_t value,
+                   std::uint32_t nanoseconds = 0) {
+        ldr(0, kHandle);
+        word(1, address);
+        mov(2, type);
+        word(3, value);
+        mov(4, nanoseconds);
+        mov(5, 0);
+        svc(kArbitrate);
     }
     void print(char letter) {
         mov(0, kData);
@@ -728,7 +765,7 @@ void test_stop_statuses() {
         const RunResult result = guest.run();
         check(result.status == status && result.steps_executed == steps, message);
     };
-    stops([](Guest& g) { g.svc(0x01); }, RunStatus::unsupported_supervisor_call, 1,
+    stops([](Guest& g) { g.svc(0x7F); }, RunStatus::unsupported_supervisor_call, 1,
           "unknown SVC");
     stops([](Guest& g) { g.mvn(1, 0); g.svc(kSleepThread); },
           RunStatus::unsupported_supervisor_call, 2, "negative sleep");
@@ -760,6 +797,204 @@ void test_stop_statuses() {
     check(guest.run().status == RunStatus::process_exited, "argument errors continue");
     check(guest.data(kResults) == 0xE0E01BFDU && guest.data(kResults + 4) == 0xD9001BEAU,
           "CreateThread argument errors");
+}
+
+void test_thread_local_storage() {
+    constexpr std::uint32_t read_tls = 0xEE1D0F70U;  // MRC p15, 0, r0, c13, c0, 3
+    Guest guest;
+    guest.base();
+    guest.create(0x20, kThreadA);
+    guest.create(0x20, kThreadA);  // Reuses the slot of the exited thread.
+    guest.emit(read_tls);
+    guest.str(0, kResults);
+    guest.svc(kExitProcess);
+    guest.at(kThreadA);
+    guest.base();
+    guest.emit(read_tls);
+    guest.str(0, kResults + 4);
+    guest.emit(0xE5901000U);  // LDR r1, [r0]
+    guest.str(1, kResults + 8);
+    guest.mvn(1, 0);
+    guest.emit(0xE5801000U);  // STR r1, [r0]
+    guest.svc(kExitThread);
+    check(guest.run().status == RunStatus::process_exited, "TLS run");
+    check(guest.data(kResults) == Kernel::tls_base &&
+              guest.data(kResults + 4) == Kernel::tls_base + Kernel::tls_block_bytes,
+          "each thread has its own TLS block");
+    check(guest.data(kResults + 8) == 0, "a reused TLS block is zeroed");
+}
+
+void test_control_memory() {
+    constexpr std::uint32_t heap = 0x08000000U;
+    constexpr std::uint32_t linear = 0x30000000U;
+    Guest guest;
+    const std::uint64_t initially_mapped = guest.memory.mapped_bytes();
+    guest.base();
+    const auto store = [&guest](std::uint32_t index) {
+        guest.str(0, kResults + 8 * index);
+        guest.str(1, kResults + 8 * index + 4);
+    };
+    guest.control_memory(3, heap, 0x2000);
+    store(0);
+    guest.emit(0xE5811000U);  // STR r1, [r1]
+    guest.control_memory(3, heap + 0x1000U, 0x1000);
+    store(1);
+    guest.control_memory(3, 0x0DFFF000U, 0x2000);
+    store(2);
+    guest.control_memory(0x10003U, 0, 0x1000);
+    store(3);
+    guest.control_memory(0x10003U, 0, 0x1000);
+    store(4);
+    guest.control_memory(3, heap + 0x10000U, 0x04000000U);
+    store(5);
+    guest.control_memory(1, heap, 0x2000);
+    store(6);
+    guest.control_memory(3, heap, 0x1000, 1);
+    store(7);
+    guest.svc(kExitProcess);
+    check(guest.run().status == RunStatus::process_exited, "memory run");
+    const auto result = [&guest](std::uint32_t index) {
+        return guest.data(kResults + 8 * index);
+    };
+    const auto address = [&guest](std::uint32_t index) {
+        return guest.data(kResults + 8 * index + 4);
+    };
+    check(result(0) == 0 && address(0) == heap, "heap allocation");
+    check(result(1) == kInvalidAddress && result(2) == kInvalidAddress,
+          "overlapping and out-of-area allocations fail");
+    check(result(3) == 0 && address(3) == linear && result(4) == 0 &&
+              address(4) == linear + 0x1000U,
+          "linear allocations choose free addresses");
+    check(result(5) == kOutOfMemory, "the memory limit is enforced");
+    check(result(6) == 0 && result(7) == 0, "a freed heap can be allocated again");
+    std::uint32_t value = 1;
+    check(guest.memory.read32(heap, value).success && value == 0 &&
+              !guest.memory.write32(heap, 1).success,
+          "a new heap is zeroed and has the requested permissions");
+
+    check(guest.kernel.reset(guest.memory, kCode, kStack) &&
+              guest.memory.mapped_bytes() == initially_mapped,
+          "reset unmaps the guest's allocations");
+
+    Guest partial;
+    partial.control_memory(3, heap, 0x2000);
+    partial.control_memory(1, heap, 0x1000);
+    check(partial.run().status == RunStatus::unsupported_supervisor_call,
+          "partial release is unsupported");
+}
+
+void test_thread_priority_query() {
+    Guest guest;
+    guest.base();
+    guest.create(0x3F, kThreadA);
+    guest.svc(kGetThreadPriority);
+    guest.str(0, kResults);
+    guest.str(1, kResults + 4);
+    guest.word(1, 0xFFFF8000U);
+    guest.svc(kGetThreadPriority);
+    guest.str(1, kResults + 8);
+    guest.mov(1, 0);
+    guest.svc(kGetThreadPriority);
+    guest.str(0, kResults + 12);
+    guest.svc(kExitProcess);
+    check(guest.run().status == RunStatus::process_exited, "priority run");
+    check(guest.data(kResults) == 0 && guest.data(kResults + 4) == 0x3F &&
+              guest.data(kResults + 8) == Kernel::main_thread_priority &&
+              guest.data(kResults + 12) == kInvalidHandle,
+          "GetThreadPriority");
+}
+
+void test_resource_limits() {
+    Guest guest;
+    guest.base();
+    guest.word(1, 0xFFFF8001U);
+    guest.svc(kGetResourceLimit);
+    guest.str(1, kHandle);
+    guest.mov(5, 1);  // RESLIMIT_COMMIT
+    guest.str(5, kHandle + 4);
+    const auto query = [&guest](std::uint32_t call, std::uint32_t offset) {
+        guest.add(0, 10, offset);
+        guest.ldr(1, kHandle);
+        guest.word(2, kData + kHandle + 4);
+        guest.mov(3, 1);
+        guest.svc(call);
+    };
+    query(kGetLimitValues, kResults);
+    query(kGetCurrentValues, kResults + 8);
+    guest.wait(0, kHandle);
+    guest.str(0, kResults + 16);
+    guest.ldr(0, kHandle);
+    guest.svc(kCloseHandle);
+    guest.str(0, kResults + 20);
+    query(kGetLimitValues, kResults);
+    guest.str(0, kResults + 24);
+    guest.svc(kExitProcess);
+    check(guest.run().status == RunStatus::process_exited, "resource limit run");
+    check(guest.data(kResults) == AddressSpace::max_mapped_bytes &&
+              guest.data(kResults + 4) == 0 &&
+              guest.data(kResults + 8) == guest.memory.mapped_bytes(),
+          "committed memory and its limit");
+    check(guest.data(kResults + 16) == kInvalidHandle && guest.data(kResults + 20) == 0 &&
+              guest.data(kResults + 24) == kInvalidHandle,
+          "a resource limit can be closed but not waited on");
+}
+
+void test_address_arbiter() {
+    constexpr std::uint32_t word = kData + 0x300;
+    constexpr std::uint32_t other = kData + 0x304;
+    constexpr std::uint32_t minus_one = 0xFFFFFFFFU;
+    Guest guest;
+    guest.base();
+    guest.svc(kCreateArbiter);
+    guest.str(1, kHandle);
+    guest.arbitrate(1, word, 0);  // 0 < 0 is false.
+    guest.str(0, kResults);
+    guest.mvn(5, 0);
+    guest.str(5, 0x300);
+    guest.str(5, 0x304);
+    guest.create(0x28, kThreadA);
+    guest.create(0x20, kThreadB);
+    guest.create(0x20, kThreadC);
+    guest.arbitrate(0, word, 1);
+    guest.print('M');
+    guest.arbitrate(0, word, minus_one);
+    guest.print('N');
+    guest.arbitrate(0, other, minus_one);
+    guest.print('O');
+    guest.arbitrate(3, word, 0, 100);
+    guest.str(0, kResults + 4);
+    guest.arbitrate(3, word, 0, 0);
+    guest.str(0, kResults + 8);
+    guest.arbitrate(1, word + 1, 0);
+    guest.str(0, kResults + 12);
+    guest.arbitrate(1, 0x5000, 0);
+    guest.str(0, kResults + 16);
+    guest.arbitrate(5, word, 0);
+    guest.str(0, kResults + 20);
+    guest.mov(6, 0);
+    guest.str(6, kHandle);
+    guest.arbitrate(1, word, 0);
+    guest.str(0, kResults + 24);
+    guest.svc(kExitProcess);
+    const std::uint32_t entries[] = {kThreadA, kThreadB, kThreadC};
+    for (std::size_t index = 0; index < 3; ++index) {
+        guest.at(entries[index]);
+        guest.base();
+        guest.arbitrate(1, index == 2 ? other : word, 0);
+        guest.print("ABC"[index]);
+        guest.svc(kExitThread);
+    }
+    check(guest.run().status == RunStatus::process_exited, "arbiter run");
+    check(guest.printed() == "BMANCO",
+          "a signal wakes the most urgent waiters of its own address");
+    check(guest.data(kResults) == 0, "a false comparison does not wait");
+    check(guest.data(kResults + 4) == kTimeout && guest.data(kResults + 8) == kTimeout,
+          "arbiter waits time out");
+    check(guest.data(kResults + 12) == 0xD8E007F1U &&
+              guest.data(kResults + 16) == kInvalidAddress &&
+              guest.data(kResults + 20) == 0xD8E007EDU &&
+              guest.data(kResults + 24) == kInvalidHandle,
+          "arbiter argument errors");
 }
 
 void test_budget_splitting() {
@@ -835,6 +1070,11 @@ int main() {
     test_thread_and_handle_limits();
     test_debug_output();
     test_stop_statuses();
+    test_thread_local_storage();
+    test_control_memory();
+    test_thread_priority_query();
+    test_resource_limits();
+    test_address_arbiter();
     test_budget_splitting();
     test_scheduler_priority_and_yield_order();
     test_scheduler_block_and_wake();
