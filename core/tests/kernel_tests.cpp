@@ -1399,6 +1399,72 @@ void test_mutex_handoff_to_waiting_thread() {
           "mutex wait, owner release, and waiter release all succeed");
 }
 
+void test_apt_lock_shared_between_sessions() {
+    constexpr std::uint32_t second_session = 0x314U;
+    constexpr std::uint32_t second_lock = 0x318U;
+    Guest guest;
+    const char srv_name[] = "srv:";
+    for (std::size_t i = 0; i < sizeof(srv_name); ++i) {
+        check(guest.memory.write8(kData + 0x80U + static_cast<std::uint32_t>(i),
+                                  static_cast<std::uint8_t>(srv_name[i])).success,
+              "write SRV name for shared APT lock test");
+    }
+    guest.word(1, kData + 0x80U);
+    guest.svc(kConnectToPort);
+    guest.word(10, kData);
+    guest.str(1, kSrvHandle);
+
+    for (const auto session : {kAptHandle, second_session}) {
+        guest.write_ipc_word(0, aurora::make_ipc_header(5, 4, 0));
+        guest.write_ipc_word(1, 0x3A545041U);  // APT:U
+        guest.write_ipc_word(2, 0x55U);
+        guest.write_ipc_word(3, 5U);
+        guest.write_ipc_word(4, 0U);
+        guest.send_ipc(kSrvHandle);
+        guest.save_ipc_word(3, session);
+    }
+    for (const auto pair : {std::pair{kAptHandle, kAptLockHandle},
+                            std::pair{second_session, second_lock}}) {
+        guest.write_ipc_word(0, aurora::make_ipc_header(1, 1, 0));
+        guest.write_ipc_word(1, 0U);
+        guest.send_ipc(pair.first);
+        guest.save_ipc_word(5, pair.second);
+    }
+
+    guest.base();
+    guest.wait(0, kAptLockHandle);
+    guest.str(0, kResults);
+    guest.create(0x20U, kThreadC);  // Higher priority: it blocks before main resumes.
+    guest.print('M');
+    guest.ldr(0, kAptLockHandle);
+    guest.svc(kReleaseMutex);
+    guest.str(0, kResults + 4U);
+    guest.svc(kExitProcess);
+
+    guest.at(kThreadC);
+    guest.base();
+    guest.print('B');
+    guest.wait(-1, second_lock);
+    guest.str(0, kResults + 8U);
+    guest.print('A');
+    guest.ldr(0, second_lock);
+    guest.svc(kReleaseMutex);
+    guest.str(0, kResults + 12U);
+    guest.svc(kExitThread);
+
+    check(guest.run().status == RunStatus::process_exited,
+          "shared APT lock contention exits cleanly");
+    check(guest.data(kAptHandle) != 0 && guest.data(second_session) != 0 &&
+              guest.data(kAptHandle) != guest.data(second_session) &&
+              guest.data(kAptLockHandle) != 0 && guest.data(second_lock) != 0 &&
+              guest.data(kAptLockHandle) != guest.data(second_lock),
+          "separate APT sessions return distinct lock handles");
+    check(guest.printed() == "BMA" && guest.data(kResults) == 0 &&
+              guest.data(kResults + 4U) == 0 && guest.data(kResults + 8U) == 0 &&
+              guest.data(kResults + 12U) == 0,
+          "distinct APT lock handles contend and transfer ownership between threads");
+}
+
 void test_budget_splitting() {
     Guest whole;
     Guest split;
@@ -1481,6 +1547,7 @@ int main() {
     test_apt_rejects_unmapped_utility_input();
     test_wait_synchronization_n_wait_any();
     test_mutex_handoff_to_waiting_thread();
+    test_apt_lock_shared_between_sessions();
     test_budget_splitting();
     test_scheduler_priority_and_yield_order();
     test_scheduler_block_and_wake();

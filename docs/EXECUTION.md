@@ -119,3 +119,10 @@ limites estão em `docs/compatibility/IPC.md`.
 
 Pendente: build e testes desta mudança; nenhuma validação foi feita no Redmi
 nesta etapa. O endpoint APT ainda não permite inicializar libctru.
+
+
+## Bases isoladas de entrada e arquivos
+
+Foram adicionados um gerador de snapshots HID para botões, circle pad e toque e um arquivo virtual somente leitura em memória. O HID ainda não está mapeado no guest, não sinaliza eventos e exige sincronização externa entre threads. O arquivo é um mapa plano: não valida hierarquia de diretórios, não interpreta RomFS e não implementa FS:USER. Ambos têm testes próprios; sua existência não implica suporte aos serviços ou a jogos. Um teste adicional exercita contenção do mutex APT por duas sessões.
+
+Os novos alvos compilaram para Android arm64; a execução no Redmi depende de reconectar o ADB.

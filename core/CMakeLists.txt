@@ -3,6 +3,8 @@ project(aurora_core LANGUAGES CXX)
 
 add_library(aurora_core STATIC
     src/core.cpp
+    src/fs_archive.cpp
+    src/hid.cpp
     src/program.cpp
     src/address_space.cpp
     src/kernel.cpp
@@ -45,6 +47,12 @@ target_include_directories(aurora_fixtures INTERFACE
 option(AURORA_BUILD_TESTS "Build aurora_core tests" OFF)
 if(AURORA_BUILD_TESTS)
     enable_testing()
+    add_executable(aurora_fs_archive_tests tests/fs_archive_tests.cpp)
+    target_link_libraries(aurora_fs_archive_tests PRIVATE aurora_core)
+    add_test(NAME aurora_fs_archive_tests COMMAND aurora_fs_archive_tests)
+    add_executable(aurora_hid_tests tests/hid_tests.cpp)
+    target_link_libraries(aurora_hid_tests PRIVATE aurora_core)
+    add_test(NAME aurora_hid_tests COMMAND aurora_hid_tests)
     add_executable(aurora_core_tests tests/core_tests.cpp)
     target_link_libraries(aurora_core_tests PRIVATE aurora_core)
     add_test(NAME aurora_core_tests COMMAND aurora_core_tests)
