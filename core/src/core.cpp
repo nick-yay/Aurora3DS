@@ -1,5 +1,7 @@
 #include <aurora/core.hpp>
 
+#include "vfp.hpp"
+
 #include <cstdint>
 
 namespace aurora {
@@ -257,14 +259,33 @@ bool Memory::write32(std::uint32_t address, std::uint32_t value) noexcept {
     return true;
 }
 
+bool Memory::read16(std::uint32_t address, std::uint16_t& value) const noexcept {
+    if (!contains(address, 2)) {
+        return false;
+    }
+    const std::size_t offset = static_cast<std::size_t>(address);
+    value = static_cast<std::uint16_t>(bytes_[offset] | (bytes_[offset + 1] << 8U));
+    return true;
+}
+
+bool Memory::write16(std::uint32_t address, std::uint16_t value) noexcept {
+    if (!contains(address, 2)) {
+        return false;
+    }
+    const std::size_t offset = static_cast<std::size_t>(address);
+    bytes_[offset] = static_cast<std::uint8_t>(value);
+    bytes_[offset + 1] = static_cast<std::uint8_t>(value >> 8U);
+    return true;
+}
+
 bool Memory::can_write(std::uint32_t address, std::size_t size) const noexcept {
     return contains(address, size);
 }
 
 void Cpu::reset(std::uint32_t entry_point) noexcept {
-    registers_.fill(0);
-    program_counter_ = entry_point;
-    cpsr_ = 0;
+    CpuState state;
+    state.program_counter = entry_point;
+    load_state(state);
 }
 
 std::uint32_t Cpu::program_counter() const noexcept {
@@ -292,13 +313,18 @@ bool Cpu::set_register(std::size_t index, std::uint32_t value) noexcept {
 }
 
 CpuState Cpu::save_state() const noexcept {
-    return {registers_, program_counter_, cpsr_};
+    return {registers_, program_counter_, cpsr_, vfp_registers_, fpscr_,
+            thread_pointer_};
 }
 
 void Cpu::load_state(const CpuState& state) noexcept {
     registers_ = state.registers;
     program_counter_ = state.program_counter;
     cpsr_ = state.cpsr & kNzcvMask;
+    vfp_registers_ = state.vfp_registers;
+    fpscr_ = state.fpscr;
+    thread_pointer_ = state.thread_pointer;
+    exclusive_ = false;
 }
 
 StepResult Cpu::step(Memory& memory) noexcept {
@@ -307,6 +333,311 @@ StepResult Cpu::step(Memory& memory) noexcept {
 
 StepResult Cpu::step(AddressSpace& memory) noexcept {
     return step_impl(memory);
+}
+
+// Completes an instruction that does not write PC itself.
+StepResult Cpu::finish(StepStatus status, std::uint32_t address,
+                       std::uint32_t instruction) noexcept {
+    if (status == StepStatus::executed) {
+        program_counter_ = address + 4U;
+    }
+    return {status, address, instruction};
+}
+
+// MUL, MLA, UMULL, UMLAL, SMULL, and SMLAL. Flag-setting forms leave C and V
+// unchanged.
+StepStatus Cpu::execute_multiply(std::uint32_t instruction) noexcept {
+    const unsigned operation = (instruction >> 21U) & 7U;
+    const unsigned high = (instruction >> 16U) & 0xFU;  // Rd of MUL and MLA.
+    const unsigned low = (instruction >> 12U) & 0xFU;   // Accumulator of MLA.
+    const unsigned rs = (instruction >> 8U) & 0xFU;
+    const unsigned rm = instruction & 0xFU;
+    const bool set_flags = (instruction & 0x00100000U) != 0;
+    const bool is_long = operation >= 4U;
+    if (operation == 2U || operation == 3U || high == 15U || low == 15U ||
+        rs == 15U || rm == 15U || (operation == 0U && low != 0U) ||
+        (is_long && high == low)) {
+        return StepStatus::unsupported_instruction;
+    }
+
+    if (!is_long) {
+        const std::uint32_t result = registers_[rm] * registers_[rs] +
+                                     (operation == 1U ? registers_[low] : 0U);
+        registers_[high] = result;
+        if (set_flags) {
+            set_nz(cpsr_, result);
+        }
+        return StepStatus::executed;
+    }
+
+    std::uint64_t result =
+        operation >= 6U
+            ? static_cast<std::uint64_t>(
+                  static_cast<std::int64_t>(static_cast<std::int32_t>(registers_[rm])) *
+                  static_cast<std::int32_t>(registers_[rs]))
+            : static_cast<std::uint64_t>(registers_[rm]) * registers_[rs];
+    if ((operation & 1U) != 0) {
+        result += (static_cast<std::uint64_t>(registers_[high]) << 32U) | registers_[low];
+    }
+    registers_[low] = static_cast<std::uint32_t>(result);
+    registers_[high] = static_cast<std::uint32_t>(result >> 32U);
+    if (set_flags) {
+        cpsr_ = (cpsr_ & ~(kNegativeFlag | kZeroFlag)) |
+                (registers_[high] & kNegativeFlag) | (result == 0 ? kZeroFlag : 0U);
+    }
+    return StepStatus::executed;
+}
+
+// SXTB, SXTH, UXTB, UXTH and their accumulating forms.
+StepStatus Cpu::execute_media(std::uint32_t instruction) noexcept {
+    const unsigned rn = (instruction >> 16U) & 0xFU;
+    const unsigned rd = (instruction >> 12U) & 0xFU;
+    const unsigned rm = instruction & 0xFU;
+    if ((instruction & 0x0FA003F0U) != 0x06A00070U || rd == 15U || rm == 15U) {
+        return StepStatus::unsupported_instruction;
+    }
+    const std::uint32_t value =
+        rotate_right(registers_[rm], ((instruction >> 10U) & 3U) * 8U);
+    const bool is_unsigned = (instruction & 0x00400000U) != 0;
+    const std::uint32_t sign = (instruction & 0x00100000U) != 0 ? 0x8000U : 0x80U;
+    std::uint32_t result = value & (sign * 2U - 1U);
+    if (!is_unsigned) {
+        result = (result ^ sign) - sign;
+    }
+    registers_[rd] = result + (rn == 15U ? 0U : registers_[rn]);
+    return StepStatus::executed;
+}
+
+// LDREX and STREX. The monitor remembers one address; every STREX and every
+// context switch clears it.
+template <typename BackingMemory>
+StepStatus Cpu::execute_exclusive(BackingMemory& memory,
+                                  std::uint32_t instruction) noexcept {
+    const unsigned rn = (instruction >> 16U) & 0xFU;
+    const unsigned rd = (instruction >> 12U) & 0xFU;
+    const unsigned rt = instruction & 0xFU;
+    const bool load = (instruction & 0x0FF00FFFU) == 0x01900F9FU;
+    const bool store = (instruction & 0x0FF00FF0U) == 0x01800F90U;
+    if ((!load && !store) || rn == 15U || rd == 15U ||
+        (store && (rt == 15U || rd == rn || rd == rt)) ||
+        (registers_[rn] & 3U) != 0) {
+        return StepStatus::unsupported_instruction;
+    }
+
+    const std::uint32_t target = registers_[rn];
+    if (load) {
+        std::uint32_t value = 0;
+        if (!memory.read32(target, value)) {
+            return StepStatus::memory_fault;
+        }
+        registers_[rd] = value;
+        exclusive_ = true;
+        exclusive_address_ = target;
+        return StepStatus::executed;
+    }
+    const bool owned = exclusive_ && exclusive_address_ == target;
+    if (owned && !memory.write32(target, registers_[rt])) {
+        return StepStatus::memory_fault;
+    }
+    exclusive_ = false;
+    registers_[rd] = owned ? 0U : 1U;
+    return StepStatus::executed;
+}
+
+// LDRH, STRH, LDRSB, LDRSH, LDRD, and STRD.
+template <typename BackingMemory>
+StepStatus Cpu::execute_extra_transfer(BackingMemory& memory,
+                                       std::uint32_t instruction) noexcept {
+    const bool pre_index = (instruction & 0x01000000U) != 0;
+    const bool add_offset = (instruction & 0x00800000U) != 0;
+    const bool immediate_offset = (instruction & 0x00400000U) != 0;
+    const bool writeback_bit = (instruction & 0x00200000U) != 0;
+    const bool load_bit = (instruction & 0x00100000U) != 0;
+    const unsigned rn = (instruction >> 16U) & 0xFU;
+    const unsigned rt = (instruction >> 12U) & 0xFU;
+    const unsigned rm = instruction & 0xFU;
+    const unsigned kind = (instruction >> 5U) & 3U;
+    const bool doubleword = !load_bit && kind != 1U;
+    const bool writeback = writeback_bit || !pre_index;
+
+    if ((!pre_index && writeback_bit) || rt == 15U ||
+        (doubleword && ((rt & 1U) != 0 || rt == 14U)) ||
+        (writeback && (rn == 15U || rn == rt || (doubleword && rn == rt + 1U))) ||
+        (!immediate_offset && ((instruction & 0xF00U) != 0 || rm == 15U ||
+                               (doubleword && kind == 2U &&
+                                (rm == rt || rm == rt + 1U))))) {
+        return StepStatus::unsupported_instruction;
+    }
+
+    const std::uint32_t base = rn == 15U ? program_counter_ + 8U : registers_[rn];
+    const std::uint32_t offset =
+        immediate_offset ? ((instruction >> 4U) & 0xF0U) | rm : registers_[rm];
+    const std::uint32_t adjusted = add_offset ? base + offset : base - offset;
+    const std::uint32_t target = pre_index ? adjusted : base;
+
+    if (doubleword) {
+        if ((target & 3U) != 0) {
+            return StepStatus::unsupported_instruction;
+        }
+        if (kind == 2U) {
+            std::uint32_t first = 0;
+            std::uint32_t second = 0;
+            if (!memory.read32(target, first) || !memory.read32(target + 4U, second)) {
+                return StepStatus::memory_fault;
+            }
+            registers_[rt] = first;
+            registers_[rt + 1U] = second;
+        } else if (!memory.can_write(target, 8) ||
+                   !memory.write32(target, registers_[rt]) ||
+                   !memory.write32(target + 4U, registers_[rt + 1U])) {
+            return StepStatus::memory_fault;
+        }
+    } else if (!load_bit) {
+        if (!memory.write16(target, static_cast<std::uint16_t>(registers_[rt]))) {
+            return StepStatus::memory_fault;
+        }
+    } else if (kind == 2U) {
+        std::uint8_t value = 0;
+        if (!memory.read8(target, value)) {
+            return StepStatus::memory_fault;
+        }
+        registers_[rt] = (value ^ 0x80U) - 0x80U;
+    } else {
+        std::uint16_t value = 0;
+        if (!memory.read16(target, value)) {
+            return StepStatus::memory_fault;
+        }
+        registers_[rt] = kind == 3U ? (value ^ 0x8000U) - 0x8000U : value;
+    }
+    if (writeback) {
+        registers_[rn] = adjusted;
+    }
+    return StepStatus::executed;
+}
+
+// VLDR, VSTR, VLDM, VSTM, and the two-register form of VMOV.
+template <typename BackingMemory>
+StepStatus Cpu::execute_vfp_transfer(BackingMemory& memory,
+                                     std::uint32_t instruction) noexcept {
+    const unsigned rn = (instruction >> 16U) & 0xFU;
+    const unsigned vd = (instruction >> 12U) & 0xFU;
+    const bool load = (instruction & 0x00100000U) != 0;
+
+    if ((instruction & 0x0FE00FF0U) == 0x0C400B10U) {
+        const unsigned low = (instruction & 0xFU) * 2U;
+        if (rn == 15U || vd == 15U || (load && rn == vd)) {
+            return StepStatus::unsupported_instruction;
+        }
+        if (load) {
+            registers_[vd] = vfp_registers_[low];
+            registers_[rn] = vfp_registers_[low + 1U];
+        } else {
+            vfp_registers_[low] = registers_[vd];
+            vfp_registers_[low + 1U] = registers_[rn];
+        }
+        return StepStatus::executed;
+    }
+
+    const bool before = (instruction & 0x01000000U) != 0;
+    const bool up = (instruction & 0x00800000U) != 0;
+    const bool writeback = (instruction & 0x00200000U) != 0;
+    const bool is_double = (instruction & 0x100U) != 0;
+    const unsigned d_bit = (instruction >> 22U) & 1U;
+    const std::uint32_t words = instruction & 0xFFU;
+    const bool single_transfer = before && !writeback;
+    const bool increment_after = !before && up;
+    const bool decrement_before = before && !up && writeback;
+    if ((instruction & 0xE00U) != 0xA00U || (is_double && d_bit != 0) ||
+        (!single_transfer && !increment_after && !decrement_before) ||
+        (rn == 15U && !(single_transfer && load))) {
+        return StepStatus::unsupported_instruction;
+    }
+
+    const std::uint32_t count = single_transfer ? (is_double ? 2U : 1U) : words;
+    const unsigned first = vd * 2U + (is_double ? 0U : d_bit);
+    // An odd word count with double registers is the obsolete FLDMX/FSTMX.
+    if (count == 0 || (is_double && (count & 1U) != 0) ||
+        first + count > vfp_registers_.size()) {
+        return StepStatus::unsupported_instruction;
+    }
+
+    const std::uint32_t base = rn == 15U ? program_counter_ + 8U : registers_[rn];
+    const std::uint32_t adjusted = up ? base + words * 4U : base - words * 4U;
+    const std::uint32_t start = before ? adjusted : base;
+    if ((start & 3U) != 0) {
+        return StepStatus::unsupported_instruction;
+    }
+    if (load) {
+        vfp::Registers loaded{};
+        for (std::uint32_t index = 0; index < count; ++index) {
+            if (!memory.read32(start + index * 4U, loaded[index])) {
+                return StepStatus::memory_fault;
+            }
+        }
+        for (std::uint32_t index = 0; index < count; ++index) {
+            vfp_registers_[first + index] = loaded[index];
+        }
+    } else {
+        if (!memory.can_write(start, count * 4U)) {
+            return StepStatus::memory_fault;
+        }
+        for (std::uint32_t index = 0; index < count; ++index) {
+            if (!memory.write32(start + index * 4U, vfp_registers_[first + index])) {
+                return StepStatus::memory_fault;
+            }
+        }
+    }
+    if (writeback) {
+        registers_[rn] = adjusted;
+    }
+    return StepStatus::executed;
+}
+
+// VFP data processing, VMOV, VMRS, VMSR, and the CP15 operations that user
+// code may issue: barriers and the read-only thread pointer.
+StepStatus Cpu::execute_coprocessor(std::uint32_t instruction) noexcept {
+    const unsigned rt = (instruction >> 12U) & 0xFU;
+    if ((instruction & 0x0F000E10U) == 0x0E000A00U) {
+        return vfp::execute_data_processing(instruction, vfp_registers_, fpscr_)
+                   ? StepStatus::executed
+                   : StepStatus::unsupported_instruction;
+    }
+    // VMRS APSR_nzcv, fpscr. Reading FPSCR into a register would expose the
+    // cumulative exception flags, which are not modelled.
+    if ((instruction & 0x0FFFFFFFU) == 0x0EF1FA10U) {
+        cpsr_ = (cpsr_ & ~kNzcvMask) | (fpscr_ & kNzcvMask);
+        return StepStatus::executed;
+    }
+    if (rt == 15U) {
+        return StepStatus::unsupported_instruction;
+    }
+    if ((instruction & 0x0FE00F7FU) == 0x0E000A10U) {  // VMOV core <-> single
+        const unsigned single =
+            ((instruction >> 16U) & 0xFU) * 2U + ((instruction >> 7U) & 1U);
+        if ((instruction & 0x00100000U) != 0) {
+            registers_[rt] = vfp_registers_[single];
+        } else {
+            vfp_registers_[single] = registers_[rt];
+        }
+        return StepStatus::executed;
+    }
+    if ((instruction & 0x0FFF0FFFU) == 0x0EE10A10U) {  // VMSR
+        if (!vfp::is_supported_fpscr(registers_[rt])) {
+            return StepStatus::unsupported_instruction;
+        }
+        fpscr_ = registers_[rt];
+        return StepStatus::executed;
+    }
+    switch (instruction & 0x0FFF0FFFU) {
+    case 0x0E070FBAU:  // Data memory barrier
+    case 0x0E070F9AU:  // Data synchronization barrier
+        return StepStatus::executed;
+    case 0x0E1D0F70U:  // Read the user read-only thread ID register
+        registers_[rt] = thread_pointer_;
+        return StepStatus::executed;
+    default:
+        return StepStatus::unsupported_instruction;
+    }
 }
 
 template <typename BackingMemory>
@@ -319,7 +650,12 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
 
     const unsigned condition = instruction >> 28U;
     if (condition == 0xFU) {
-        return {StepStatus::unsupported_instruction, address, instruction};
+        if (instruction != 0xF57FF01FU) {  // CLREX
+            return {StepStatus::unsupported_instruction, address, instruction};
+        }
+        exclusive_ = false;
+        program_counter_ = address + 4U;
+        return {StepStatus::executed, address, instruction};
     }
     if (!condition_passed(condition, cpsr_)) {
         program_counter_ = address + 4U;
@@ -350,13 +686,16 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
 
     const std::uint32_t pc_value = address + 8U;
 
+    if ((instruction & 0x0E000010U) == 0x06000010U) {
+        return finish(execute_media(instruction), address, instruction);
+    }
+
     // Single data transfer with an immediate 12-bit or shifted-register offset.
-    // Media encodings, translated post-index operations, and unpredictable PC
-    // or writeback shapes are outside this subset.
+    // Translated post-index operations and unpredictable PC or writeback shapes
+    // are outside this subset.
     if ((instruction & 0x0C000000U) == 0x04000000U) {
         const bool register_offset = (instruction & 0x02000000U) != 0;
-        if (register_offset &&
-            ((instruction & 0x10U) != 0 || (instruction & 0xFU) == 15U)) {
+        if (register_offset && (instruction & 0xFU) == 15U) {
             return {StepStatus::unsupported_instruction, address, instruction};
         }
 
@@ -508,8 +847,11 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
         return {StepStatus::executed, address, instruction};
     }
 
-    if ((instruction & 0x0C000000U) != 0) {
-        return {StepStatus::unsupported_instruction, address, instruction};
+    if ((instruction & 0x0E000000U) == 0x0C000000U) {
+        return finish(execute_vfp_transfer(memory, instruction), address, instruction);
+    }
+    if ((instruction & 0x0F000000U) == 0x0E000000U) {
+        return finish(execute_coprocessor(instruction), address, instruction);
     }
 
     // BX and BLX (register).
@@ -530,29 +872,38 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
         return {StepStatus::executed, address, instruction};
     }
 
-    // MUL and MULS. MULS leaves C and V unchanged.
-    if ((instruction & 0x0FE000F0U) == 0x00000090U) {
-        const unsigned destination = (instruction >> 16U) & 0xFU;
-        const unsigned rs = (instruction >> 8U) & 0xFU;
+    // Multiplies, exclusives, and halfword or doubleword transfers.
+    if ((instruction & 0x02000090U) == 0x00000090U) {
+        if ((instruction & 0x60U) != 0) {
+            return finish(execute_extra_transfer(memory, instruction), address,
+                          instruction);
+        }
+        if ((instruction & 0x01000000U) != 0) {
+            return finish(execute_exclusive(memory, instruction), address, instruction);
+        }
+        return finish(execute_multiply(instruction), address, instruction);
+    }
+
+    // CLZ
+    if ((instruction & 0x0FFF0FF0U) == 0x016F0F10U) {
+        const unsigned target = (instruction >> 12U) & 0xFU;
         const unsigned rm = instruction & 0xFU;
-        if ((instruction & 0x0000F000U) != 0 || destination == 15U ||
-            rs == 15U || rm == 15U) {
+        if (target == 15U || rm == 15U) {
             return {StepStatus::unsupported_instruction, address, instruction};
         }
-        const std::uint32_t product = registers_[rm] * registers_[rs];
-        registers_[destination] = product;
-        if ((instruction & 0x00100000U) != 0) {
-            set_nz(cpsr_, product);
+        std::uint32_t count = 0;
+        while (count < 32U && ((registers_[rm] << count) & kNegativeFlag) == 0) {
+            ++count;
         }
+        registers_[target] = count;
         program_counter_ = address + 4U;
         return {StepStatus::executed, address, instruction};
     }
 
-    // The rest of the multiply and extra load/store space is not implemented.
-    if ((instruction & 0x02000090U) == 0x00000090U) {
-        return {StepStatus::unsupported_instruction, address, instruction};
+    if ((instruction & 0x0FFFFFFFU) == 0x0320F000U) {  // NOP
+        program_counter_ = address + 4U;
+        return {StepStatus::executed, address, instruction};
     }
-
     // ARM data-processing operations. Operand2 accepts rotated immediates and
     // immediate/register-controlled shifts. Unpredictable PC forms and
     // encodings outside this subset are rejected before architectural state
@@ -568,7 +919,7 @@ StepResult Cpu::step_impl(BackingMemory& memory) noexcept {
     const bool writes_pc = !compare && destination == 15U;
     const bool register_shift = (instruction & 0x02000010U) == 0x10U;
 
-    // MSR, MRS, CLZ and the other miscellaneous encodings are compares
+    // MSR, MRS and the other miscellaneous encodings are compares
     // without S. MOVS pc and friends would restore an unmodelled SPSR.
     if ((compare && (!set_flags || destination != 0U)) ||
         (move && source_index != 0U) || (writes_pc && set_flags) ||

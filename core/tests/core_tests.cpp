@@ -1,6 +1,7 @@
 #include <aurora/core.hpp>
 
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 
 namespace {
@@ -180,7 +181,9 @@ void test_register_operand_arithmetic_and_rejected_forms() {
 
 bool same_state(const aurora::CpuState& left, const aurora::CpuState& right) {
     return left.registers == right.registers &&
-           left.program_counter == right.program_counter && left.cpsr == right.cpsr;
+           left.program_counter == right.program_counter && left.cpsr == right.cpsr &&
+           left.vfp_registers == right.vfp_registers && left.fpscr == right.fpscr &&
+           left.thread_pointer == right.thread_pointer;
 }
 
 std::uint32_t read_register(const aurora::Cpu& cpu, std::size_t index) {
@@ -291,6 +294,321 @@ void test_multiply() {
     check(cpu.step(memory).status == aurora::StepStatus::executed &&
               read_register(cpu, 3) == 0xFFFFFFFFU && cpu.cpsr() == 0xB0000000U,
           "MULS sets only N and Z");
+}
+
+constexpr std::uint32_t kRunFast = 0x03000000U;
+
+aurora::CpuState step_state(const aurora::CpuState& state, std::uint32_t instruction,
+                            const char* message) {
+    aurora::Memory memory(4);
+    check(memory.write32(0, instruction), message);
+    aurora::Cpu cpu;
+    cpu.load_state(state);
+    check(cpu.step(memory).status == aurora::StepStatus::executed &&
+              cpu.program_counter() == 4,
+          message);
+    return cpu.save_state();
+}
+
+void test_armv6_register_operations() {
+    struct RegisterCase {
+        std::uint32_t instruction;
+        std::array<std::uint32_t, 4> before;
+        std::uint32_t r2;
+        std::uint32_t r3;
+        std::uint32_t cpsr;
+        const char* message;
+    };
+    // Every case starts with C and V set.
+    const RegisterCase cases[] = {
+        {0xE0232190U, {7, 6, 5, 0}, 5, 47, 0x30000000U, "MLA"},
+        {0xE0332190U, {1, 1, 0xFFFFFFFFU, 9}, 0xFFFFFFFFU, 0, 0x70000000U, "MLAS"},
+        {0xE0932190U, {0xFFFFFFFFU, 0xFFFFFFFFU, 0, 0}, 1, 0xFFFFFFFEU, 0xB0000000U,
+         "UMULLS"},
+        {0xE0C32190U, {0xFFFFFFFEU, 3, 0, 0}, 0xFFFFFFFAU, 0xFFFFFFFFU, 0x30000000U,
+         "SMULL"},
+        {0xE0A32190U, {0x80000000U, 2, 0xFFFFFFFFU, 1}, 0xFFFFFFFFU, 2, 0x30000000U,
+         "UMLAL"},
+        {0xE0F32190U, {0xFFFFFFFFU, 1, 1, 0}, 0, 0, 0x70000000U, "SMLALS"},
+        {0xE6F13070U, {0xABCD8001U, 0x10000U, 0, 0}, 0, 0x18001U, 0x30000000U, "UXTAH"},
+        {0xE6A13070U, {0x80U, 1, 0, 0}, 0, 0xFFFFFF81U, 0x30000000U, "SXTAB"},
+        {0xE6AF3470U, {0x8100U, 0, 0, 0}, 0, 0xFFFFFF81U, 0x30000000U, "SXTB rotated"},
+        {0xE6BF3070U, {0x18000U, 0, 0, 0}, 0, 0xFFFF8000U, 0x30000000U, "SXTH"},
+        {0xE6EF3C70U, {0xFE000000U, 0, 0, 0}, 0, 0xFEU, 0x30000000U, "UXTB rotated"},
+        {0xE16F3F10U, {0, 0, 0, 0}, 0, 32, 0x30000000U, "CLZ of zero"},
+        {0xE16F3F10U, {0x00010000U, 0, 0, 0}, 0, 15, 0x30000000U, "CLZ"},
+        {0xE320F000U, {0, 0, 2, 3}, 2, 3, 0x30000000U, "NOP"},
+        {0xEE070FBAU, {0, 0, 2, 3}, 2, 3, 0x30000000U, "memory barrier"},
+        {0xEE1D3F70U, {0, 0, 0, 0}, 0, 0x1FF82200U, 0x30000000U, "thread pointer"},
+    };
+    for (const RegisterCase& test : cases) {
+        aurora::CpuState state;
+        for (std::size_t index = 0; index < test.before.size(); ++index) {
+            state.registers[index] = test.before[index];
+        }
+        state.cpsr = 0x30000000U;
+        state.thread_pointer = 0x1FF82200U;
+        const aurora::CpuState after = step_state(state, test.instruction, test.message);
+        check(after.registers[2] == test.r2 && after.registers[3] == test.r3 &&
+                  after.cpsr == test.cpsr,
+              test.message);
+    }
+}
+
+void test_halfword_and_doubleword_transfers() {
+    struct TransferCase {
+        std::uint32_t instruction;
+        std::uint32_t base;
+        std::uint32_t r2;
+        std::uint32_t r3;
+        const char* message;
+    };
+    // Starts with r0 = 32, r1 = 4, r2 = 0x22222222, r3 = 0x33333333.
+    const TransferCase loads[] = {
+        {0xE1D020B2U, 32, 0x8001U, 0x33333333U, "LDRH"},
+        {0xE1D020F2U, 32, 0xFFFF8001U, 0x33333333U, "LDRSH"},
+        {0xE1D020D0U, 32, 0xFFFFFF80U, 0x33333333U, "LDRSB"},
+        {0xE01020B1U, 28, 0xFF80U, 0x33333333U, "LDRH post-indexed by a register"},
+        {0xE0C020D8U, 40, 0x8001FF80U, 0x12345678U, "LDRD post-indexed"},
+    };
+    const auto prepare = [](aurora::Memory& memory, std::uint32_t instruction,
+                            const char* message) {
+        check(memory.write32(0, instruction) && memory.write32(32, 0x8001FF80U) &&
+                  memory.write32(36, 0x12345678U),
+              message);
+        aurora::CpuState state;
+        state.registers[0] = 32;
+        state.registers[1] = 4;
+        state.registers[2] = 0x22222222U;
+        state.registers[3] = 0x33333333U;
+        aurora::Cpu cpu;
+        cpu.load_state(state);
+        return cpu;
+    };
+    for (const TransferCase& test : loads) {
+        aurora::Memory memory(64);
+        aurora::Cpu cpu = prepare(memory, test.instruction, test.message);
+        check(cpu.step(memory).status == aurora::StepStatus::executed &&
+                  read_register(cpu, 0) == test.base &&
+                  read_register(cpu, 2) == test.r2 && read_register(cpu, 3) == test.r3,
+              test.message);
+    }
+
+    aurora::Memory memory(64);
+    aurora::Cpu cpu = prepare(memory, 0xE16020B4U, "write STRH r2, [r0, #-4]!");
+    check(cpu.step(memory).status == aurora::StepStatus::executed &&
+              read_register(cpu, 0) == 28 && read_word(memory, 28) == 0x2222U,
+          "STRH writes only two bytes and its base");
+    cpu = prepare(memory, 0xE18020F1U, "write STRD r2, [r0, r1]");
+    check(cpu.step(memory).status == aurora::StepStatus::executed &&
+              read_word(memory, 36) == 0x22222222U && read_word(memory, 40) == 0x33333333U,
+          "STRD writes both registers");
+
+    // Only the first word of the pair is inside memory.
+    for (const std::uint32_t instruction : {0xE0C020D8U, 0xE0C020F8U}) {
+        aurora::Memory small(36);
+        check(small.write32(0, instruction), "write crossing doubleword transfer");
+        aurora::CpuState state;
+        state.registers[0] = 32;
+        state.registers[2] = 1;
+        cpu.load_state(state);
+        check(cpu.step(small).status == aurora::StepStatus::memory_fault &&
+                  same_state(cpu.save_state(), state) && read_word(small, 32) == 0,
+              "a faulting doubleword transfer changes nothing");
+    }
+}
+
+void test_exclusive_monitor() {
+    constexpr std::uint32_t strex = 0xE1802F91U;  // STREX r2, r1, [r0]
+    const auto attempt = [](std::uint32_t between, bool reload, std::uint32_t expected,
+                            const char* message) {
+        aurora::Memory memory(64);
+        check(memory.write32(0, 0xE1903F9FU) && memory.write32(4, between) &&
+                  memory.write32(8, strex) && memory.write32(12, strex) &&
+                  memory.write32(32, 7),
+              message);
+        aurora::Cpu cpu;
+        cpu.reset();
+        check(cpu.set_register(0, 32) && cpu.set_register(1, 9), message);
+        check(cpu.run(memory, 2).steps_executed == 2 && read_register(cpu, 3) == 7, message);
+        if (reload) {
+            cpu.load_state(cpu.save_state());
+        }
+        check(cpu.run(memory, 1).steps_executed == 1 &&
+                  read_register(cpu, 2) == expected &&
+                  read_word(memory, 32) == (expected == 0 ? 9U : 7U),
+              message);
+        check(cpu.run(memory, 1).steps_executed == 1 && read_register(cpu, 2) == 1,
+              "a second STREX fails");
+    };
+    attempt(0xE320F000U, false, 0, "LDREX and STREX");
+    attempt(0xF57FF01FU, false, 1, "CLREX breaks the reservation");
+    attempt(0xE320F000U, true, 1, "a context switch breaks the reservation");
+}
+
+std::uint64_t double_bits(double value) {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+void set_double(aurora::CpuState& state, std::size_t index, std::uint64_t bits) {
+    state.vfp_registers[index * 2] = static_cast<std::uint32_t>(bits);
+    state.vfp_registers[index * 2 + 1] = static_cast<std::uint32_t>(bits >> 32U);
+}
+
+std::uint64_t get_double(const aurora::CpuState& state, std::size_t index) {
+    return state.vfp_registers[index * 2] |
+           (static_cast<std::uint64_t>(state.vfp_registers[index * 2 + 1]) << 32U);
+}
+
+void test_vfp_arithmetic() {
+    constexpr std::uint64_t nan = 0x7FF8000000000000ULL;
+    constexpr std::uint64_t one = 0x3FF0000000000000ULL;
+    constexpr std::uint64_t minimum = 0x0010000000000000ULL;
+    struct ArithmeticCase {
+        std::uint32_t instruction;
+        std::uint64_t d0;
+        std::uint64_t d1;
+        std::uint64_t d2;
+        std::uint64_t result;  // Of d2; s4 is its low word.
+        const char* message;
+    };
+    const ArithmeticCase cases[] = {
+        {0xEE302B01U, double_bits(1.5), double_bits(2.25), 0, double_bits(3.75), "VADD"},
+        {0xEE302B41U, double_bits(1.5), double_bits(2.25), 0, double_bits(-0.75), "VSUB"},
+        {0xEE202B01U, double_bits(1.5), double_bits(-2.0), 0, double_bits(-3.0), "VMUL"},
+        {0xEE802B01U, one, double_bits(3.0), 0, 0x3FD5555555555555ULL, "VDIV"},
+        {0xEE002B01U, double_bits(2.0), double_bits(3.0), one, double_bits(7.0), "VMLA"},
+        {0xEE002B41U, double_bits(2.0), double_bits(3.0), one, double_bits(-5.0), "VMLS"},
+        {0xEE002B01U, 0x3FF0000002000000ULL, 0x3FF0000002000000ULL,
+         0xBFF0000004000000ULL, 0, "VMLA rounds its product"},
+        {0xEEB02B40U, 0x7FF0000000000001ULL, 0, 0, 0x7FF0000000000001ULL,
+         "VMOV keeps NaN bits"},
+        {0xEEB02BC0U, double_bits(-4.5), 0, 0, double_bits(4.5), "VABS"},
+        {0xEEB12B40U, 0, 0, 0, 0x8000000000000000ULL, "VNEG"},
+        {0xEE802B01U, 0, 0, 0, nan, "invalid division gives the default NaN"},
+        {0xEE302B01U, 0xFFF8000000000123ULL, one, 0, nan, "NaN payloads are dropped"},
+        {0xEE202B01U, minimum | 0x8000000000000000ULL, double_bits(0.5), 0,
+         0x8000000000000000ULL, "subnormal results flush to a signed zero"},
+        {0xEE302B01U, 1, minimum, 0, minimum, "subnormal operands flush to zero"},
+        {0xEE302A01U, 0x3F800000U, 0x40000000U, one,
+         one | 0x40400000U, "VADD single"},
+        {0xEE802A01U, 0x3F800000U, 0x40400000U, one, one | 0x3EAAAAABU, "VDIV single"},
+        {0xEEB12AC0U, 0x40000000U, 0, one, one | 0x3FB504F3U, "VSQRT single"},
+        {0xEEB12AC0U, 0xBF800000U, 0, one, one | 0x7FC00000U, "VSQRT of a negative"},
+        {0xEEB72AC0U, 0x3FC00000U, 0, 0, double_bits(1.5), "VCVT single to double"},
+        {0xEEB72BC0U, double_bits(1.5), 0, one, one | 0x3FC00000U, "VCVT double to single"},
+        {0xEEB82BC0U, 0xFFFFFFFEU, 0, 0, double_bits(-2.0), "VCVT from signed"},
+        {0xEEB82B40U, 0xFFFFFFFEU, 0, 0, double_bits(4294967294.0), "VCVT from unsigned"},
+        {0xEEBD2BC0U, double_bits(-1.9), 0, one, one | 0xFFFFFFFFU, "VCVT rounds to zero"},
+        {0xEEBD2BC0U, double_bits(3e9), 0, one, one | 0x7FFFFFFFU, "VCVT saturates"},
+        {0xEEBD2BC0U, nan, 0, one, one, "VCVT of NaN"},
+        {0xEEBC2BC0U, double_bits(3e9), 0, one, one | 3000000000U, "VCVT to unsigned"},
+        {0xEEBC2BC0U, double_bits(-1.0), 0, one, one, "VCVT of a negative to unsigned"},
+    };
+    for (const ArithmeticCase& test : cases) {
+        aurora::CpuState state;
+        state.fpscr = kRunFast;
+        set_double(state, 0, test.d0);
+        set_double(state, 1, test.d1);
+        set_double(state, 2, test.d2);
+        const aurora::CpuState after = step_state(state, test.instruction, test.message);
+
+        check(get_double(after, 2) == test.result && get_double(after, 0) == test.d0 &&
+                  get_double(after, 1) == test.d1,
+              test.message);
+    }
+
+    struct CompareCase {
+        std::uint64_t left;
+        std::uint64_t right;
+        std::uint32_t flags;
+    };
+    const CompareCase comparisons[] = {
+        {one, double_bits(2.0), 0x80000000U},
+        {0x8000000000000000ULL, 0, 0x60000000U},
+        {double_bits(2.0), one, 0x20000000U},
+        {nan, one, 0x30000000U},
+    };
+    for (const CompareCase& test : comparisons) {
+        aurora::CpuState state;
+        state.fpscr = kRunFast;
+        set_double(state, 0, test.left);
+        set_double(state, 1, test.right);
+        state = step_state(state, 0xEEB40B41U, "VCMP");
+        check(state.cpsr == 0 && state.fpscr == (kRunFast | test.flags), "VCMP flags");
+        state.program_counter = 0;
+        check(step_state(state, 0xEEF1FA10U, "VMRS").cpsr == test.flags,
+              "VMRS copies the comparison to the CPSR");
+    }
+
+    aurora::CpuState state;
+    state.registers[1] = kRunFast;
+    check(step_state(state, 0xEEE11A10U, "VMSR").fpscr == kRunFast, "VMSR sets FPSCR");
+    aurora::Memory memory(4);
+    check(memory.write32(0, 0xEEE11A10U), "write VMSR");
+    state.registers[1] = kRunFast | 0x00C00000U;
+    aurora::Cpu cpu;
+    cpu.load_state(state);
+    check(cpu.step(memory).status == aurora::StepStatus::unsupported_instruction &&
+              same_state(cpu.save_state(), state),
+          "other rounding modes are refused");
+}
+
+void test_vfp_transfers() {
+    aurora::Memory memory(128);
+    const std::uint32_t program[] = {
+        0xEC432B18U,  // VMOV d8, r2, r3
+        0xED2D8B02U,  // VPUSH {d8}
+        0xEE082A10U,  // VMOV s16, r2 (after r2 changes)
+        0xECBD8B02U,  // VPOP {d8}
+        0xEC554B18U,  // VMOV r4, r5, d8
+        0xEE186A90U,  // VMOV r6, s17
+        0xED9F0A06U,  // VLDR s0, [pc, #24] (address 56)
+        0xED008B02U,  // VSTR d8, [r0, #-8]
+        0xECE00A03U,  // VSTMIA r0!, {s1-s3}
+    };
+    for (std::uint32_t index = 0; index < 9; ++index) {
+        check(memory.write32(index * 4, program[index]), "write VFP transfer");
+    }
+    check(memory.write32(56, 0x3F800000U), "write VFP literal");
+    aurora::CpuState state;
+    state.registers[0] = 80;
+    state.registers[2] = 0x11111111U;
+    state.registers[3] = 0x22222222U;
+    state.registers[13] = 128;
+    state.vfp_registers[1] = 0xA1U;
+    state.vfp_registers[2] = 0xA2U;
+    state.vfp_registers[3] = 0xA3U;
+    aurora::Cpu cpu;
+    cpu.load_state(state);
+    check(cpu.run(memory, 2).steps_executed == 2 && read_register(cpu, 13) == 120 &&
+              read_word(memory, 120) == 0x11111111U && read_word(memory, 124) == 0x22222222U,
+          "VPUSH stores the low word first");
+    check(cpu.set_register(2, 5), "change VMOV source");
+    check(cpu.run(memory, 7).steps_executed == 7, "VFP transfers execute");
+    check(read_register(cpu, 13) == 128 && read_register(cpu, 4) == 0x11111111U &&
+              read_register(cpu, 5) == 0x22222222U && read_register(cpu, 6) == 0x22222222U,
+          "VPOP restores the pushed register");
+    check(cpu.save_state().vfp_registers[0] == 0x3F800000U, "VLDR reads a literal");
+    check(read_word(memory, 72) == 0x11111111U && read_word(memory, 76) == 0x22222222U,
+          "VSTR stores below its base");
+    check(read_word(memory, 80) == 0xA1U && read_word(memory, 88) == 0xA3U &&
+              read_register(cpu, 0) == 92,
+          "VSTMIA stores singles and advances its base");
+
+    for (const std::uint32_t instruction : {0xECB00B04U, 0xECA00B04U}) {
+        aurora::Memory small(24);
+        check(small.write32(0, instruction), "write crossing VLDM/VSTM");
+        aurora::CpuState before;
+        before.registers[0] = 16;
+        before.vfp_registers.fill(1);
+        cpu.load_state(before);
+        check(cpu.step(small).status == aurora::StepStatus::memory_fault &&
+                  same_state(cpu.save_state(), before) && read_word(small, 16) == 0,
+              "a faulting VLDM/VSTM changes nothing");
+    }
 }
 
 void test_register_offset_transfers() {
@@ -488,14 +806,25 @@ void test_rejected_encodings_are_atomic() {
         0xE080F210U,  // ADD pc with a register shift
         0xE1B0F00EU,  // MOVS pc, lr
         0xE12FFF3FU,  // BLX pc
-        0xE0810392U,  // UMULL
-        0xE1D100B0U,  // LDRH
-        0xE1910F9FU,  // LDREX
+        0xE0410392U,  // UMAAL
+        0xE0800291U,  // UMULL with equal destinations
+        0xE1D0F0B0U,  // LDRH pc
+        0xE1C010D0U,  // LDRD with an odd register
+        0xE0C000F8U,  // STRD with writeback over its data
+        0xE1802F92U,  // STREX with status equal to data
+        0xE6CF0070U,  // UXTB16
+        0xF57FF05FU,  // ARMv7 DMB
+        0xEE300B01U,  // VADD without flush-to-zero and default NaN
+        0xEE700B01U,  // VADD with d16
+        0xEEB70B00U,  // VMOV immediate (VFPv3)
+        0xEEF10A10U,  // VMRS to a core register
+        0xEC900B03U,  // FLDMX
+        0xEC900A00U,  // VLDM with no registers
+        0xEE100F10U,  // privileged CP15 read
         0xE1020091U,  // SWP
         0xE10F0000U,  // MRS
         0xE128F000U,  // MSR register
         0xE328F20FU,  // MSR immediate
-        0xE16F1F11U,  // CLZ
     };
 
     for (const std::uint32_t instruction : instructions) {
@@ -770,6 +1099,11 @@ int main() {
     test_pc_operands_literal_load_and_pc_writes();
     test_add_subtract_and_test_flags();
     test_multiply();
+    test_armv6_register_operations();
+    test_halfword_and_doubleword_transfers();
+    test_exclusive_monitor();
+    test_vfp_arithmetic();
+    test_vfp_transfers();
     test_register_offset_transfers();
     test_interworking_branches_and_thumb_refusal();
     test_load_store_multiple_modes();

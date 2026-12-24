@@ -9,12 +9,17 @@ add_library(aurora_core STATIC
     src/kernel_memory.cpp
     src/kernel_objects.cpp
     src/scheduler.cpp
+    src/vfp.cpp
 )
 target_include_directories(aurora_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 target_compile_features(aurora_core PUBLIC cxx_std_17)
 set_target_properties(aurora_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# VMLA and VMLS round twice, so the compiler must not fuse them.
+if(NOT MSVC)
+    target_compile_options(aurora_core PRIVATE -ffp-contract=off)
+endif()
 
 option(AURORA_BUILD_TESTS "Build aurora_core tests" OFF)
 if(AURORA_BUILD_TESTS)
