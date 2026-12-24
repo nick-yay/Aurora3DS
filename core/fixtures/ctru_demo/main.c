@@ -2,8 +2,8 @@
  * Aurora3DS guest fixture: a real .3dsx linked with unmodified libctru.
  *
  * libctru's crt0, heaps, TLS, locks and threads run as shipped. The scoped
- * __appInit/__appExit call libctru's SRV and APT lifecycle APIs; HID and FS
- * startup stay out of this fixture until those services are implemented.
+ * __appInit/__appExit call libctru's SRV, APT and HID lifecycle APIs. The
+ * fixture polls buttons and touch once. FS startup remains out of scope.
  *
  * Built by .github/workflows/fixtures.yml. Any unexpected result ends in
  * svcBreak; success ends in a normal exit from main.
@@ -20,13 +20,19 @@
 
 static Result srv_init_result;
 static Result apt_init_result;
+static Result hid_init_result;
+
+/* This fixture polls HID directly and does not need IRRST/New 3DS support. */
+bool hidShouldUseIrrst(void) { return false; }
 
 void __appInit(void) {
     srv_init_result = srvInit();
     apt_init_result = R_SUCCEEDED(srv_init_result) ? aptInit() : srv_init_result;
+    hid_init_result = R_SUCCEEDED(apt_init_result) ? hidInit() : apt_init_result;
 }
 
 void __appExit(void) {
+    if (R_SUCCEEDED(hid_init_result)) hidExit();
     if (R_SUCCEEDED(apt_init_result)) aptExit();
     if (R_SUCCEEDED(srv_init_result)) srvExit();
 }
@@ -71,6 +77,17 @@ int main(int argc, char **argv) {
     say("ctru: srv init ok");
     require(R_SUCCEEDED(apt_init_result) && aptIsActive());
     say("ctru: apt init ok");
+    require(R_SUCCEEDED(hid_init_result));
+    say("ctru: hid init ok");
+    hidScanInput();
+    require(hidKeysHeld() == 0);
+    touchPosition touch = {1, 1};
+    circlePosition circle = {1, 1};
+    hidTouchRead(&touch);
+    hidCircleRead(&circle);
+    require(touch.px == 0 && touch.py == 0);
+    require(circle.dx == 0 && circle.dy == 0);
+    say("ctru: hid scan ok");
     say("ctru: main start");
 
     char *block = malloc(100000);
